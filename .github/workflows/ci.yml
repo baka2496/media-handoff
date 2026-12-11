@@ -1,0 +1,13 @@
+﻿name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  windows-helper:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 編譯並執行「音樂讓路」測試
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File windows/build.ps1
