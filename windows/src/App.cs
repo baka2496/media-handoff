@@ -1,0 +1,280 @@
+// 音樂讓路：工作列右下角的小圖示 + 背景偵測
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace MusicYield
+{
+    public static class Program
+    {
+        public const string AppName = "音樂讓路";
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunValue = "MusicYield";
+
+        static string baseDir;
+        static string settingsPath;
+        static Settings settings = new Settings();
+        static DateTime settingsStamp = DateTime.MinValue;
+        static volatile string status = "啟動中…";
+        static volatile bool paused;
+        static volatile bool stopping;
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            settingsPath = Path.Combine(baseDir, "settings.ini");
+            bool console = Array.IndexOf(args, "--console") >= 0;
+            if (console || Array.IndexOf(args, "--dump") >= 0) {
+                // 視窗程式沒有主控台，直接用 UTF-8 寫到標準輸出（給 PowerShell 轉存或除錯用）
+                var w = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+                w.AutoFlush = true;
+                Console.SetOut(w);
+            }
+            if (Array.IndexOf(args, "--dump") >= 0) return Dump();
+
+            bool created;
+            using (var mutex = new Mutex(true, "MusicYield.SingleInstance", out created))
+            {
+                if (!created)
+                {
+                    if (!console) MessageBox.Show(AppName + " 已經在執行了，請看工作列右下角的圖示。", AppName);
+                    return 1;
+                }
+                if (!console) Log.FilePath = Path.Combine(baseDir, "log.txt");
+                LoadSettings(true);
+                Log.Write("啟動");
+                var worker = new Thread(Worker);
+                worker.IsBackground = true;
+                worker.SetApartmentState(ApartmentState.MTA);
+                worker.Start();
+
+                if (console)
+                {
+                    Console.CancelKeyPress += delegate(object s, ConsoleCancelEventArgs e) { e.Cancel = true; stopping = true; };
+                    while (!stopping) Thread.Sleep(200);
+                }
+                else RunTray();
+                stopping = true;
+                worker.Join(3000);
+                Log.Write("結束");
+            }
+            return 0;
+        }
+
+        static void LoadSettings(bool force)
+        {
+            try
+            {
+                if (!File.Exists(settingsPath)) File.WriteAllText(settingsPath, Settings.DefaultFileText, new UTF8Encoding(true));
+                var stamp = File.GetLastWriteTimeUtc(settingsPath);
+                if (!force && stamp == settingsStamp) return;
+                var enabled = settings.Enabled;
+                settings = Settings.Parse(File.ReadAllText(settingsPath, Encoding.UTF8));
+                if (!force) settings.Enabled = enabled; // 啟用/停用以選單為準
+                settingsStamp = stamp;
+                if (!force) Log.Write("已重新讀取設定");
+            }
+            catch (Exception e) { Log.Write("讀取設定失敗：" + e.Message); }
+        }
+
+        public static string Friendly(string appId)
+        {
+            if (string.IsNullOrEmpty(appId)) return "";
+            var t = appId;
+            int bang = t.LastIndexOf('!'); if (bang >= 0) t = t.Substring(bang + 1);
+            int slash = Math.Max(t.LastIndexOf('\\'), t.LastIndexOf('/')); if (slash >= 0) t = t.Substring(slash + 1);
+            if (t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) t = t.Substring(0, t.Length - 4);
+            if (t.Equals("MSEdge", StringComparison.OrdinalIgnoreCase)) return "Edge";
+            return t;
+        }
+
+        static void Worker()
+        {
+            var audio = new AudioMonitor();
+            var media = new MediaControl();
+            var decider = new Decider();
+            var since = new Dictionary<string, long>();
+            int selfPid = Process.GetCurrentProcess().Id;
+            var clock = Stopwatch.StartNew();
+            long lastSettingsCheck = 0;
+            string lastWho = null, lastStatus = null;
+            int errors = 0;
+
+            while (!stopping)
+            {
+                try
+                {
+                    long now = clock.ElapsedMilliseconds;
+                    if (now - lastSettingsCheck > 2000) { LoadSettings(false); lastSettingsCheck = now; }
+                    var s = settings;
+
+                    var sessions = media.Sessions();
+                    Decider.UpdatePlayingSince(sessions, since, now);
+                    string candidate = Decider.PickMusic(sessions, since, s.MusicApps, decider.Blocked);
+
+                    PausedState ps = PausedState.None;
+                    if (decider.PausedId != null)
+                    {
+                        ps = PausedState.Missing;
+                        foreach (var m in sessions) if (m.Id == decider.PausedId) ps = m.Playing ? PausedState.Playing : PausedState.Paused;
+                    }
+                    string musicId = decider.PausedId != null ? decider.PausedId : candidate;
+
+                    var sources = audio.Snapshot();
+                    string who;
+                    bool loud = Decider.OtherIsLoud(sources, musicId, s, selfPid, out who);
+                    if (loud) lastWho = who;
+
+                    int blockedBefore = decider.Blocked.Count;
+                    var cmd = decider.Tick(now, s, candidate, ps, loud);
+                    if (decider.Blocked.Count > blockedBefore)
+                        Log.Write("停止控制 " + candidate + "：它一接播就又有聲音，可能是辨認錯了音樂是哪個程式。可在設定檔 ignore_processes 加入干擾的程式。");
+
+                    if (cmd.Kind == CommandKind.Pause)
+                    {
+                        bool ok = media.Pause(cmd.SessionId);
+                        Log.Write((ok ? "暫停 " : "暫停失敗 ") + cmd.SessionId + "（因為 " + who + " 有聲音）");
+                        if (!ok) decider.Reset();
+                    }
+                    else if (cmd.Kind == CommandKind.Play)
+                    {
+                        bool ok = media.Play(cmd.SessionId);
+                        Log.Write((ok ? "接播 " : "接播失敗 ") + cmd.SessionId);
+                    }
+
+                    string st;
+                    if (!s.Enabled) st = "已停用";
+                    else if (decider.PausedId != null) st = "已暫停 " + Friendly(decider.PausedId) + "（" + lastWho + " 有聲音）";
+                    else if (candidate != null) st = "正在聽 " + Friendly(candidate) + "，有其他聲音就暫停";
+                    else st = "待命中（沒有正在播放的音樂）";
+                    paused = decider.PausedId != null;
+                    status = st;
+                    if (st != lastStatus) { if (lastStatus != null && !st.StartsWith("已暫停")) Log.Write("狀態：" + st); lastStatus = st; }
+                    errors = 0;
+                }
+                catch (Exception e)
+                {
+                    errors++;
+                    if (errors <= 3 || errors % 100 == 0) Log.Write("錯誤：" + e.Message);
+                    media.Reset();
+                    if (errors > 3) Thread.Sleep(1000);
+                }
+                Thread.Sleep(100);
+            }
+            audio.Dispose();
+        }
+
+        // ---- 工作列圖示 ----
+        static Icon MakeIcon(Color color)
+        {
+            using (var bmp = new Bitmap(32, 32))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    using (var b = new SolidBrush(color)) g.FillEllipse(b, 1, 1, 30, 30);
+                    using (var f = new Font("Segoe UI Symbol", 17, FontStyle.Bold, GraphicsUnit.Pixel))
+                    using (var w = new SolidBrush(Color.White))
+                    {
+                        var sf = new StringFormat(); sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                        g.DrawString("♪", f, w, new RectangleF(0, 1, 32, 32), sf);
+                    }
+                }
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+
+        static bool AutoStart
+        {
+            get
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
+                    return k != null && k.GetValue(RunValue) != null;
+            }
+            set
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (value) k.SetValue(RunValue, "\"" + Application.ExecutablePath + "\"");
+                    else k.DeleteValue(RunValue, false);
+                }
+            }
+        }
+
+        static void RunTray()
+        {
+            Application.EnableVisualStyles();
+            var normal = MakeIcon(Color.FromArgb(37, 99, 235));
+            var pausedIcon = MakeIcon(Color.FromArgb(217, 119, 6));
+            var offIcon = MakeIcon(Color.FromArgb(120, 120, 120));
+
+            var tray = new NotifyIcon();
+            tray.Icon = normal;
+            tray.Text = AppName;
+            var menu = new ContextMenuStrip();
+            var statusItem = new ToolStripMenuItem(status); statusItem.Enabled = false;
+            var enabledItem = new ToolStripMenuItem("自動暫停與接播"); enabledItem.CheckOnClick = true; enabledItem.Checked = settings.Enabled;
+            enabledItem.CheckedChanged += delegate { settings.Enabled = enabledItem.Checked; Log.Write(enabledItem.Checked ? "使用者啟用" : "使用者停用"); };
+            var autoItem = new ToolStripMenuItem("開機時自動執行"); autoItem.CheckOnClick = true;
+            try { autoItem.Checked = AutoStart; } catch { }
+            autoItem.CheckedChanged += delegate { try { AutoStart = autoItem.Checked; } catch (Exception e) { MessageBox.Show("無法設定：" + e.Message, AppName); } };
+            var settingsItem = new ToolStripMenuItem("打開設定檔");
+            settingsItem.Click += delegate { LoadSettings(false); Process.Start("notepad.exe", "\"" + settingsPath + "\""); };
+            var logItem = new ToolStripMenuItem("查看紀錄");
+            logItem.Click += delegate { if (File.Exists(Log.FilePath)) Process.Start("notepad.exe", "\"" + Log.FilePath + "\""); };
+            var exitItem = new ToolStripMenuItem("結束");
+            exitItem.Click += delegate { tray.Visible = false; Application.Exit(); };
+            menu.Items.AddRange(new ToolStripItem[] { statusItem, new ToolStripSeparator(), enabledItem, autoItem, settingsItem, logItem, new ToolStripSeparator(), exitItem });
+            tray.ContextMenuStrip = menu;
+            // 左鍵點一下也打開選單
+            tray.MouseUp += delegate(object o, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                var show = typeof(NotifyIcon).GetMethod("ShowContextMenu", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                if (show != null) show.Invoke(tray, null);
+            };
+            tray.Visible = true;
+
+            var timer = new System.Windows.Forms.Timer();
+            timer.Interval = 300;
+            timer.Tick += delegate
+            {
+                var st = status;
+                statusItem.Text = st;
+                var tip = AppName + "：" + st;
+                tray.Text = tip.Length > 63 ? tip.Substring(0, 62) + "…" : tip;
+                tray.Icon = !settings.Enabled ? offIcon : (paused ? pausedIcon : normal);
+            };
+            timer.Start();
+            Application.Run();
+            timer.Stop();
+            tray.Visible = false;
+            tray.Dispose();
+        }
+
+        // ---- 診斷：列出目前的媒體與發聲程式 ----
+        static int Dump()
+        {
+            var media = new MediaControl();
+            Console.WriteLine("媒體工作階段：");
+            foreach (var m in media.Sessions()) Console.WriteLine("  " + m.Id + (m.Playing ? "  [播放中]" : "  [未播放]"));
+            using (var audio = new AudioMonitor())
+            {
+                audio.Snapshot(); Thread.Sleep(150);
+                Console.WriteLine("發聲中的程式：");
+                foreach (var s in audio.Snapshot())
+                    Console.WriteLine("  " + (s.IsSystem ? "系統音效" : s.ProcessName) + "  pid=" + s.Pid + "  音量=" + s.Peak.ToString("0.000") +
+                        (s.Muted ? "  [靜音]" : "") + (s.PackageFamily.Length > 0 ? "  套件=" + s.PackageFamily : ""));
+            }
+            return 0;
+        }
+    }
+}
