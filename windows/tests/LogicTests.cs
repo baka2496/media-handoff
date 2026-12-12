@@ -249,6 +249,61 @@ static class LogicTests
             Check(l != null && l.Contains("oddplayer") && pauses <= 2, "加快後，自己暫停自己的循環一樣在 2 次內學會（" + pauses + " 次）");
         }
 
+        Console.WriteLine("影片不是音樂（2026-12-12 23:12 影片被暫停的問題）");
+        {
+            var vsince = new Dictionary<string, long>();
+            var list = new List<MediaInfo> { new MediaInfo("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", true, true) };
+            Decider.UpdatePlayingSince(list, vsince, 0);
+            list.Add(new MediaInfo("Chrome", true, false));
+            Decider.UpdatePlayingSince(list, vsince, 5000);
+            Check(Decider.PickMusic(list, vsince, new string[0], null) == "Chrome", "影片比較早開始播，也不會被當成音樂；音樂是 Chrome");
+            Check(Decider.PickMusic(new List<MediaInfo> { list[0] }, vsince, new string[0], null) == null, "只有影片在播 → 沒有可暫停的音樂（影片不會被暫停）");
+        }
+        {
+            // 重現：Chrome 聽歌，媒體播放器播影片，影片中間常有超過 0.4 秒的安靜
+            var fast = new Settings();
+            var d = new Decider(); long t = 0; int pauses = 0, plays = 0;
+            Func<bool, bool, List<Command>> tick = (loud, videoPlaying) =>
+            {
+                var cs = new List<Command>();
+                var c = d.Tick(t, fast, d.PausedId != null ? null : "Chrome", d.PausedId != null ? PausedState.Paused : PausedState.None, loud, loud ? "Microsoft.Media.Player" : null, true, videoPlaying);
+                if (c.Kind == CommandKind.Pause) pauses++;
+                if (c.Kind == CommandKind.Play) plays++;
+                t += 10; return cs;
+            };
+            for (int i = 0; i < 100; i++) tick(false, false);           // 只有音樂
+            for (int seg = 0; seg < 10; seg++)                           // 影片：講話 2 秒、安靜 1.5 秒，重複
+            {
+                for (int i = 0; i < 200; i++) tick(true, true);
+                for (int i = 0; i < 150; i++) tick(false, true);
+            }
+            Check(pauses == 1 && plays == 0 && d.PausedId == "Chrome", "影片播放中：音樂只暫停 1 次，影片安靜時也不接播（暫停 " + pauses + "、接播 " + plays + "）");
+            for (int i = 0; i < 30; i++) tick(false, false);            // 影片暫停 0.3 秒
+            Check(plays == 0, "影片剛停 0.3 秒 → 還不接播");
+            for (int i = 0; i < 20; i++) tick(false, false);
+            Check(plays == 1 && d.PausedId == null, "影片停了 0.4 秒 → 音樂接播");
+        }
+        {
+            // 保險：別的程式一直說自己在播、卻完全沒聲音 30 秒 → 還是要把音樂放回來
+            var fast = new Settings();
+            var d = new Decider(); long t = 0; int plays = 0;
+            for (int i = 0; i < 10; i++, t += 10) d.Tick(t, fast, "Chrome", PausedState.None, true, "X", true, false);
+            for (int i = 0; i < 2900; i++, t += 10) if (d.Tick(t, fast, null, PausedState.Paused, false, null, true, true).Kind == CommandKind.Play) plays++;
+            Check(plays == 0, "卡住的「播放中」：29 秒內不接播");
+            for (int i = 0; i < 200; i++, t += 10) if (d.Tick(t, fast, null, PausedState.Paused, false, null, true, true).Kind == CommandKind.Play) plays++;
+            Check(plays == 1, "卡住的「播放中」：滿 30 秒安靜後接播");
+        }
+        {
+            // 沒有其他媒體在播（例如 Discord 提示音）→ 照舊 0.4 秒接播
+            var fast = new Settings();
+            var d = new Decider(); long t = 0; long pauseAt = -1, playAt = -1;
+            for (int i = 0; i < 10; i++, t += 10) if (d.Tick(t, fast, "Chrome", PausedState.None, true, "Discord", true, false).Kind == CommandKind.Pause) pauseAt = t;
+            long q = t;
+            for (int i = 0; i < 100; i++, t += 10) if (d.Tick(t, fast, null, PausedState.Paused, false, null, true, false).Kind == CommandKind.Play && playAt < 0) playAt = t;
+            Check(pauseAt >= 0 && playAt - q == 400, "一般提示音：安靜 " + (playAt - q) + "ms 就接播（不受影片規則影響）");
+        }
+        Check(Program.Friendly("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic") == "媒體播放器", "狀態顯示「媒體播放器」");
+
         Console.WriteLine("設定檔");
         var def = Settings.Parse(Settings.DefaultFileText);
         Check(def.MinSoundMs == 30 && def.ResumeAfterMs == 400 && Math.Abs(def.PeakThreshold - 0.01f) < 1e-6 && def.IncludeSystemSounds, "預設設定檔讀得回預設值");

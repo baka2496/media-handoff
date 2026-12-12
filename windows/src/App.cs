@@ -97,6 +97,8 @@ namespace MusicYield
             int slash = Math.Max(t.LastIndexOf('\\'), t.LastIndexOf('/')); if (slash >= 0) t = t.Substring(slash + 1);
             if (t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) t = t.Substring(0, t.Length - 4);
             if (t.Equals("MSEdge", StringComparison.OrdinalIgnoreCase)) return "Edge";
+            if (t.Equals("Microsoft.ZuneMusic", StringComparison.OrdinalIgnoreCase)) return "媒體播放器";
+            if (t.StartsWith("Telegram", StringComparison.OrdinalIgnoreCase)) return "Telegram";
             return t;
         }
 
@@ -175,7 +177,12 @@ namespace MusicYield
 
                     int blockedBefore = decider.Blocked.Count;
                     bool heard = Decider.MusicIsHeard(sources, musicId, s, decider.LearnedFor(musicId));
-                    var cmd = decider.Tick(now, s, candidate, ps, loud, who, heard);
+                    // 音樂被我們暫停時，有沒有別的媒體（影片）正在播 → 有就等它停了才接播
+                    bool otherMedia = false; string otherMediaName = null;
+                    if (decider.PausedId != null)
+                        foreach (var m in sessions)
+                            if (m.Playing && m.Id != decider.PausedId) { otherMedia = true; otherMediaName = m.Id; break; }
+                    var cmd = decider.Tick(now, s, candidate, ps, loud, who, heard, otherMedia);
                     if (decider.JustLearned != null)
                     {
                         var parts = decider.JustLearned.Split('|');
@@ -205,6 +212,8 @@ namespace MusicYield
 
                     string st;
                     if (!s.Enabled) st = "已停用";
+                    else if (decider.PausedId != null && decider.HoldingForMedia && otherMediaName != null)
+                        st = "已暫停 " + Friendly(decider.PausedId) + "（" + Friendly(otherMediaName) + " 播放中，停了才接播）";
                     else if (decider.PausedId != null) st = "已暫停 " + Friendly(decider.PausedId) + "（" + lastWho + " 有聲音）";
                     else if (candidate != null) st = "正在聽 " + Friendly(candidate) + "，有其他聲音就暫停";
                     else st = "待命中（沒有正在播放的音樂）";

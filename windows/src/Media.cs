@@ -34,10 +34,16 @@ namespace MusicYield
             var list = new List<MediaInfo>();
             foreach (var s in Manager().GetSessions())
             {
-                bool playing = false;
-                try { playing = s.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing; }
+                bool playing = false, video = false;
+                try
+                {
+                    var info = s.GetPlaybackInfo();
+                    playing = info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                    // 播放器自己告訴 Windows 這是影片還是音樂（媒體播放器播影片 = Video，Chrome 聽歌 = Music）
+                    video = info.PlaybackType.HasValue && info.PlaybackType.Value == Windows.Media.MediaPlaybackType.Video;
+                }
                 catch { }
-                list.Add(new MediaInfo(s.SourceAppUserModelId, playing));
+                list.Add(new MediaInfo(s.SourceAppUserModelId, playing, video));
             }
             return list;
         }
