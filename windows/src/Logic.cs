@@ -9,8 +9,8 @@ namespace MusicYield
     public class Settings
     {
         public bool Enabled = true;
-        public int MinSoundMs = 200;        // 其他聲音持續多久才暫停音樂
-        public int ResumeAfterMs = 2000;     // 其他聲音安靜多久才接著播
+        public int MinSoundMs = 30;         // 其他聲音持續多久才暫停音樂
+        public int ResumeAfterMs = 400;      // 其他聲音安靜多久才接著播
         public float PeakThreshold = 0.01f;  // 音量門檻（0~1），低於這個當作沒聲音
         public bool IncludeSystemSounds = true; // Windows 通知音也算
         public string[] IgnoreProcesses = new string[0];
@@ -19,9 +19,9 @@ namespace MusicYield
         public const string DefaultFileText =
 "# 音樂讓路 設定檔（改完存檔就會生效，不用重開）\r\n" +
 "# 其他聲音持續多少毫秒才暫停音樂（1000 = 1 秒）\r\n" +
-"min_sound_ms=200\r\n" +
+"min_sound_ms=30\r\n" +
 "# 其他聲音安靜多少毫秒後，音樂接著播\r\n" +
-"resume_after_ms=2000\r\n" +
+"resume_after_ms=400\r\n" +
 "# 音量門檻，0 到 1 之間。數字越小越敏感\r\n" +
 "peak_threshold=0.01\r\n" +
 "# Windows 通知音、系統提示音也要暫停音樂嗎？true = 要，false = 不要\r\n" +
@@ -211,6 +211,7 @@ namespace MusicYield
         }
 
         public bool WaitingForQuiet { get { return waitForQuiet; } }
+        public long LoudSince { get { return loudSince; } }
 
         // 選出「音樂」：正在播放中、最早開始播的那一個
         public static string PickMusic(List<MediaInfo> sessions, Dictionary<string, long> playingSince, string[] musicApps, HashSet<string> blocked)

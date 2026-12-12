@@ -17,6 +17,11 @@ namespace MusicYield
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunValue = "MusicYield";
 
+        public const int AudioPollMs = 10;   // 多久看一次各程式音量
+        // Windows 預設計時器約 15.6ms 才跳一次，Sleep(10) 實際會睡 15~31ms；開 1ms 精度才準
+        [System.Runtime.InteropServices.DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+        [System.Runtime.InteropServices.DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+        public const int MediaPollMs = 100;  // 多久讀一次媒體播放狀態
         static string baseDir;
         static string settingsPath;
         static Settings settings = new Settings();
@@ -138,6 +143,9 @@ namespace MusicYield
             long lastSettingsCheck = 0;
             string lastWho = null, lastStatus = null;
             int errors = 0;
+            List<MediaInfo> sessions = null;
+            long sessionsAt = 0;
+            timeBeginPeriod(1);
 
             while (!stopping)
             {
@@ -147,7 +155,8 @@ namespace MusicYield
                     if (now - lastSettingsCheck > 2000) { LoadSettings(false); lastSettingsCheck = now; }
                     var s = settings;
 
-                    var sessions = media.Sessions();
+                    // 音量每 20ms 看一次；媒體播放狀態變化較慢，每 100ms 讀一次就好（剛送出指令後馬上重讀）
+                    if (sessions == null || now - sessionsAt >= MediaPollMs) { sessions = media.Sessions(); sessionsAt = now; }
                     Decider.UpdatePlayingSince(sessions, since, now);
                     string candidate = Decider.PickMusic(sessions, since, s.MusicApps, decider.Blocked);
 
@@ -179,14 +188,19 @@ namespace MusicYield
 
                     if (cmd.Kind == CommandKind.Pause)
                     {
+                        long heardAt = decider.LoudSince, sendAt = clock.ElapsedMilliseconds;
                         bool ok = media.Pause(cmd.SessionId);
-                        Log.Write((ok ? "暫停 " : "暫停失敗 ") + cmd.SessionId + "（因為 " + who + " 有聲音）");
+                        long doneAt = clock.ElapsedMilliseconds;
+                        Log.Write((ok ? "暫停 " : "暫停失敗 ") + cmd.SessionId + "（因為 " + who + " 有聲音；聽到後 " +
+                            (sendAt - heardAt) + "ms 送出，暫停指令花 " + (doneAt - sendAt) + "ms，本輪讀狀態花 " + (sendAt - now) + "ms）");
                         if (!ok) decider.Reset();
+                        sessions = null;
                     }
                     else if (cmd.Kind == CommandKind.Play)
                     {
                         bool ok = media.Play(cmd.SessionId);
                         Log.Write((ok ? "接播 " : "接播失敗 ") + cmd.SessionId);
+                        sessions = null;
                     }
 
                     string st;
@@ -204,10 +218,12 @@ namespace MusicYield
                     errors++;
                     if (errors <= 3 || errors % 100 == 0) Log.Write("錯誤：" + e.Message);
                     media.Reset();
+                    sessions = null;
                     if (errors > 3) Thread.Sleep(1000);
                 }
-                Thread.Sleep(100);
+                Thread.Sleep(AudioPollMs);
             }
+            timeEndPeriod(1);
             audio.Dispose();
         }
 
