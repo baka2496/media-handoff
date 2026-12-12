@@ -41,10 +41,24 @@ static class LogicTests
         return cmds;
     }
 
+    // 跟程式一樣每 20ms 一次；學到之後，下一次檢查起它的聲音就不算「其他聲音」（OtherIsLoud 會排除它）
+    static int RunLearning(Decider d, Settings s, ref long t, int ms, string id, string who)
+    {
+        int pauses = 0;
+        for (int i = 0; i < ms; i += 20)
+        {
+            bool counted = d.LearnedFor(id) == null;
+            var c = d.Tick(t, s, d.PausedId != null ? null : id, d.PausedId != null ? PausedState.Paused : PausedState.None, counted, counted ? who : null, !counted);
+            if (c.Kind == CommandKind.Pause) pauses++;
+            t += 20;
+        }
+        return pauses;
+    }
+
     static int Main()
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
-        var s = new Settings();
+        var s = Settings.Parse("min_sound_ms=200\nresume_after_ms=2000"); // 時機測試沿用 0.2 秒 / 2 秒，數字好讀；預設值另外測
 
         Console.WriteLine("辨認音樂屬於哪個程式");
         Check(Names.SessionMatchesProcess("Chrome", "chrome", ""), "Chrome 工作階段 = chrome.exe");
@@ -165,8 +179,7 @@ static class LogicTests
             for (int round = 0; round < 8; round++)
             {
                 foreach (var c in RunW(d, s, ref t, 1700, "Odd.MusicApp", PausedState.Paused, false, null, false)) { }
-                bool stillCounted = d.LearnedFor("Odd.MusicApp") == null; // 程式裡學到後 OtherIsLoud 就不算它
-                foreach (var c in RunW(d, s, ref t, 300, "Odd.MusicApp", PausedState.Paused, stillCounted, "oddplayer", !stillCounted)) if (c.Kind == CommandKind.Pause) pauses++;
+                pauses += RunLearning(d, s, ref t, 300, "Odd.MusicApp", "oddplayer");
                 foreach (var c in RunW(d, s, ref t, 2200, "Odd.MusicApp", PausedState.Paused, false, null, false)) { }
             }
             var learned = d.LearnedFor("Odd.MusicApp");
@@ -199,14 +212,51 @@ static class LogicTests
             Check(d.LearnedFor("X.Player") == null && pauses == 5, "LINE 通話斷斷續續：每次都暫停（" + pauses + " 次），不會被誤學");
         }
 
+        Console.WriteLine("預設速度（比第一版快 5 倍以上）");
+        {
+            var fast = new Settings();
+            Check(fast.MinSoundMs * 5 <= 200 && fast.ResumeAfterMs * 5 <= 2000, "預設值至少快 5 倍（200→" + fast.MinSoundMs + "ms、2000→" + fast.ResumeAfterMs + "ms）");
+            Check(MusicYield.Program.AudioPollMs * 10 == 100, "音量每 10ms 檢查一次（第一版 100ms）");
+            var d = new Decider(); long t = 0; long pauseAt = -1, playAt = -1;
+            const int step = 20; // 跟程式一樣每 20ms 一次
+            for (; t < 1000; t += step) d.Tick(t, fast, "Chrome", PausedState.None, false);
+            long soundStart = t;
+            for (; t < soundStart + 1000; t += step)
+            {
+                var c = d.Tick(t, fast, d.PausedId != null ? null : "Chrome", d.PausedId != null ? PausedState.Paused : PausedState.None, true, "Discord");
+                if (c.Kind == CommandKind.Pause && pauseAt < 0) pauseAt = t;
+            }
+            long soundEnd = t;
+            for (; t < soundEnd + 2000; t += step)
+            {
+                var c = d.Tick(t, fast, d.PausedId != null ? null : "Chrome", d.PausedId != null ? PausedState.Paused : PausedState.None, false);
+                if (c.Kind == CommandKind.Play && playAt < 0) playAt = t;
+            }
+            Check(pauseAt >= 0 && pauseAt - soundStart <= 60, "其他聲音出現後 " + (pauseAt - soundStart) + "ms 就暫停（要 ≤ 60ms）");
+            Check(playAt >= 0 && playAt - soundEnd >= 400 && playAt - soundEnd <= 420, "安靜後 " + (playAt - soundEnd) + "ms 接播（要 400~420ms）");
+        }
+        {
+            // 加快後，Telegram 那種「自己暫停自己」的循環仍然要能自動學會
+            var fast = new Settings();
+            var d = new Decider(); long t = 0; int pauses = 0;
+            for (int round = 0; round < 8; round++)
+            {
+                RunW(d, fast, ref t, 1700, "Odd.MusicApp", PausedState.Paused, false, null, false);
+                pauses += RunLearning(d, fast, ref t, 300, "Odd.MusicApp", "oddplayer");
+                RunW(d, fast, ref t, 600, "Odd.MusicApp", PausedState.Paused, false, null, false);
+            }
+            var l = d.LearnedFor("Odd.MusicApp");
+            Check(l != null && l.Contains("oddplayer") && pauses <= 2, "加快後，自己暫停自己的循環一樣在 2 次內學會（" + pauses + " 次）");
+        }
+
         Console.WriteLine("設定檔");
         var def = Settings.Parse(Settings.DefaultFileText);
-        Check(def.MinSoundMs == 200 && def.ResumeAfterMs == 2000 && Math.Abs(def.PeakThreshold - 0.01f) < 1e-6 && def.IncludeSystemSounds, "預設設定檔讀得回預設值");
+        Check(def.MinSoundMs == 30 && def.ResumeAfterMs == 400 && Math.Abs(def.PeakThreshold - 0.01f) < 1e-6 && def.IncludeSystemSounds, "預設設定檔讀得回預設值");
         var custom = Settings.Parse("min_sound_ms=1000\nresume_after_ms=500\npeak_threshold=0.05\nmusic_apps=Spotify.exe，chrome");
         Check(custom.MinSoundMs == 1000 && custom.ResumeAfterMs == 500 && Math.Abs(custom.PeakThreshold - 0.05f) < 1e-6, "自訂數值");
         Check(custom.MusicApps.Length == 2 && custom.MusicApps[0] == "spotify" && custom.MusicApps[1] == "chrome", "清單可用中英文逗號、自動去掉 .exe");
         var bad = Settings.Parse("min_sound_ms=abc\npeak_threshold=5");
-        Check(bad.MinSoundMs == 200 && Math.Abs(bad.PeakThreshold - 0.01f) < 1e-6, "亂填的數值改用預設");
+        Check(bad.MinSoundMs == 30 && Math.Abs(bad.PeakThreshold - 0.01f) < 1e-6, "亂填的數值改用預設");
         Check(Program.Friendly("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == "Spotify" && Program.Friendly("MSEdge") == "Edge", "狀態顯示用好讀的名稱");
 
         Console.WriteLine();
