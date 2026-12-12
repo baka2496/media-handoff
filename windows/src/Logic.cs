@@ -159,7 +159,9 @@ namespace MusicYield
     {
         public string Id;
         public bool Playing;
+        public bool IsVideo;   // Windows 標記這是影片（例如媒體播放器播影片）→ 絕不當成音樂去暫停
         public MediaInfo(string id, bool playing) { Id = id; Playing = playing; }
+        public MediaInfo(string id, bool playing, bool isVideo) { Id = id; Playing = playing; IsVideo = isVideo; }
     }
 
     public enum PausedState { None, Missing, Playing, Paused }
@@ -212,6 +214,10 @@ namespace MusicYield
 
         public bool WaitingForQuiet { get { return waitForQuiet; } }
         public long LoudSince { get { return loudSince; } }
+        public bool HoldingForMedia;            // 現在是因為影片還在播而不接播
+        bool sawOtherMedia;                     // 這次暫停期間有沒有看到別的媒體在播
+        long mediaStoppedSince = -1;
+        public const int MediaHoldMaxQuietMs = 30000;
 
         // 選出「音樂」：正在播放中、最早開始播的那一個
         public static string PickMusic(List<MediaInfo> sessions, Dictionary<string, long> playingSince, string[] musicApps, HashSet<string> blocked)
@@ -220,6 +226,7 @@ namespace MusicYield
             foreach (var m in sessions)
             {
                 if (!m.Playing || m.Id == null) continue;
+                if (m.IsVideo) continue; // 影片不是音樂，不暫停它
                 if (blocked != null && blocked.Contains(m.Id)) continue;
                 if (musicApps != null && musicApps.Length > 0 && !Names.MatchesAny(m.Id, musicApps)) continue;
                 long at;
@@ -274,11 +281,13 @@ namespace MusicYield
 
         public void Reset() { PausedId = null; waitForQuiet = false; loudSince = -1; }
 
-        public Command Tick(long now, Settings s, string candidate, PausedState pausedState, bool otherLoud, string who = null, bool musicHeard = false)
+        public Command Tick(long now, Settings s, string candidate, PausedState pausedState, bool otherLoud, string who = null, bool musicHeard = false, bool otherMediaPlaying = false)
         {
             if (otherLoud) { if (loudSince < 0) loudSince = now; quietSince = -1; }
             else { if (quietSince < 0) quietSince = now; loudSince = -1; }
             bool quietLongEnough = !otherLoud && quietSince >= 0 && now - quietSince >= s.ResumeAfterMs;
+            if (otherMediaPlaying) { sawOtherMedia = true; mediaStoppedSince = -1; }
+            else if (sawOtherMedia && mediaStoppedSince < 0) mediaStoppedSince = now;
 
             if (!s.Enabled)
             {
@@ -300,7 +309,13 @@ namespace MusicYield
                     // 使用者自己按了播放：尊重他，等這段其他聲音結束後才再管
                     PausedId = null; waitForQuiet = otherLoud; return Command.Nothing;
                 }
-                if (quietLongEnough)
+                // 影片（或其他媒體）還在播：中間安靜的片段不算結束，等它暫停或播完才接播。
+                // 保險：如果它說在播、卻已經 30 秒完全沒聲音，就當作結束了。
+                bool holdForMedia = otherMediaPlaying && !(quietSince >= 0 && now - quietSince >= MediaHoldMaxQuietMs);
+                // 影片停下後也要再等 resume_after_ms（例如換下一集、短暫緩衝，不要馬上接播）
+                if (!otherMediaPlaying && mediaStoppedSince >= 0 && now - mediaStoppedSince < s.ResumeAfterMs) holdForMedia = true;
+                HoldingForMedia = holdForMedia;
+                if (quietLongEnough && !holdForMedia)
                 {
                     var id = PausedId; PausedId = null;
                     lastPlayAt[id] = now;
@@ -339,6 +354,7 @@ namespace MusicYield
                 }
                 else loopCount[candidate] = 0;
                 PausedId = candidate; pausedAt = now; pauseWho = who; firstQuietAfterPause = -1;
+                sawOtherMedia = otherMediaPlaying; mediaStoppedSince = -1;
                 return Command.Make(CommandKind.Pause, candidate);
             }
             return Command.Nothing;
