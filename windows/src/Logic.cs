@@ -113,6 +113,16 @@ namespace MusicYield
             if (slash >= 0) tail = tail.Substring(slash + 1);
             tail = Normalize(tail);
             if (tail == proc) return true;
+            // 拆成小段再比：Telegram.TelegramDesktop → telegram、telegramdesktop
+            var path = id;
+            int lastSlash = Math.Max(path.LastIndexOf('\\'), path.LastIndexOf('/'));
+            if (lastSlash >= 0) path = path.Substring(lastSlash + 1);
+            foreach (var part in path.Split(new[] { '.', '!', '_', ' ', '-' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part == "exe") continue;
+                if (part == proc) return true;
+                if (proc.Length >= 4 && part.StartsWith(proc)) return true;
+            }
             // 已知別名
             if (proc == "msedge" && (tail == "msedge" || tail == "microsoftedge")) return true;
             if (proc == "chrome" && tail == "google chrome") return true;
@@ -169,13 +179,36 @@ namespace MusicYield
     {
         public string PausedId;          // 由我們暫停的音樂
         long pausedAt;
+        string pauseWho;                 // 是誰的聲音讓我們暫停
+        long firstQuietAfterPause = -1;
         long loudSince = -1;
         long quietSince = 0;
         bool waitForQuiet;               // 使用者手動繼續播放後，等其他聲音停了才再管
-        public readonly HashSet<string> Blocked = new HashSet<string>(); // 偵測到自己跟自己打架的音樂
+        public readonly HashSet<string> Blocked = new HashSet<string>(); // 自己跟自己打架、又學不會的音樂
+        // 自動學到的：這個音樂的聲音其實是哪些程式發出的（例如 Telegram.TelegramDesktop → telegram）
+        public readonly Dictionary<string, HashSet<string>> Learned = new Dictionary<string, HashSet<string>>();
+        public string JustLearned;       // 剛學到的「音樂|程式」，給外面寫紀錄、存檔
         readonly Dictionary<string, long> lastPlayAt = new Dictionary<string, long>();
+        readonly Dictionary<string, bool> lastQuickQuiet = new Dictionary<string, bool>();
+        readonly Dictionary<string, string> lastWho = new Dictionary<string, string>();
         readonly Dictionary<string, int> loopCount = new Dictionary<string, int>();
         public const int PauseSettleMs = 1500; // 暫停指令送出後，播放狀態變更的緩衝時間
+        public const int QuickQuietMs = 1000;  // 一暫停，那個聲音在這時間內就停 → 很可能就是音樂自己
+        public const int LoopWindowMs = 4000;  // 接播後這段時間內又被同一個聲音打斷 → 算一次循環
+
+        public HashSet<string> LearnedFor(string musicId)
+        {
+            HashSet<string> set;
+            if (musicId != null && Learned.TryGetValue(musicId, out set)) return set;
+            return null;
+        }
+
+        public void Learn(string musicId, string process)
+        {
+            HashSet<string> set;
+            if (!Learned.TryGetValue(musicId, out set)) { set = new HashSet<string>(); Learned[musicId] = set; }
+            set.Add(Names.Normalize(process));
+        }
 
         public bool WaitingForQuiet { get { return waitForQuiet; } }
 
@@ -207,7 +240,7 @@ namespace MusicYield
         }
 
         // 有沒有「音樂以外」的聲音
-        public static bool OtherIsLoud(List<SoundSource> sources, string musicId, Settings s, int selfPid, out string who)
+        public static bool OtherIsLoud(List<SoundSource> sources, string musicId, Settings s, int selfPid, HashSet<string> learned, out string who)
         {
             who = null;
             foreach (var src in sources)
@@ -217,6 +250,7 @@ namespace MusicYield
                 if (src.IsSystem && !s.IncludeSystemSounds) continue;
                 var name = Names.Normalize(src.ProcessName);
                 if (!src.IsSystem && Array.IndexOf(s.IgnoreProcesses, name) >= 0) continue;
+                if (!src.IsSystem && learned != null && learned.Contains(name)) continue;
                 if (musicId != null && !src.IsSystem && Names.SessionMatchesProcess(musicId, src.ProcessName, src.PackageFamily)) continue;
                 who = src.IsSystem ? "系統音效" : (src.ProcessName.Length > 0 ? src.ProcessName : ("程式 " + src.Pid));
                 return true;
@@ -224,9 +258,22 @@ namespace MusicYield
             return false;
         }
 
+        // 音樂自己現在有沒有聲音（有對到程式，或是學到的程式）
+        public static bool MusicIsHeard(List<SoundSource> sources, string musicId, Settings s, HashSet<string> learned)
+        {
+            if (musicId == null) return false;
+            foreach (var src in sources)
+            {
+                if (src.IsSystem || src.Muted || src.Peak < s.PeakThreshold) continue;
+                if (Names.SessionMatchesProcess(musicId, src.ProcessName, src.PackageFamily)) return true;
+                if (learned != null && learned.Contains(Names.Normalize(src.ProcessName))) return true;
+            }
+            return false;
+        }
+
         public void Reset() { PausedId = null; waitForQuiet = false; loudSince = -1; }
 
-        public Command Tick(long now, Settings s, string candidate, PausedState pausedState, bool otherLoud)
+        public Command Tick(long now, Settings s, string candidate, PausedState pausedState, bool otherLoud, string who = null, bool musicHeard = false)
         {
             if (otherLoud) { if (loudSince < 0) loudSince = now; quietSince = -1; }
             else { if (quietSince < 0) quietSince = now; loudSince = -1; }
@@ -245,6 +292,7 @@ namespace MusicYield
 
             if (PausedId != null)
             {
+                if (!otherLoud && firstQuietAfterPause < 0) firstQuietAfterPause = quietSince;
                 if (pausedState == PausedState.Missing || pausedState == PausedState.None) { PausedId = null; return Command.Nothing; }
                 if (pausedState == PausedState.Playing && now - pausedAt > PauseSettleMs)
                 {
@@ -255,6 +303,8 @@ namespace MusicYield
                 {
                     var id = PausedId; PausedId = null;
                     lastPlayAt[id] = now;
+                    lastQuickQuiet[id] = firstQuietAfterPause >= 0 && firstQuietAfterPause - pausedAt < QuickQuietMs;
+                    lastWho[id] = pauseWho;
                     return Command.Make(CommandKind.Play, id);
                 }
                 return Command.Nothing;
@@ -268,15 +318,26 @@ namespace MusicYield
             if (candidate != null && Blocked.Contains(candidate)) return Command.Nothing;
             if (candidate != null && otherLoud && loudSince >= 0 && now - loudSince >= s.MinSoundMs)
             {
-                // 防呆：音樂一接播，「其他聲音」就馬上出現 → 很可能其實是音樂自己的聲音
-                long lp;
-                if (lastPlayAt.TryGetValue(candidate, out lp) && now - lp < s.MinSoundMs + 1200)
+                // 防呆：上次一暫停那個聲音就停、一接播它又馬上出現 → 那個聲音其實就是音樂自己
+                long lp; bool quick; string prevWho;
+                // 只在「聽不到音樂自己的聲音」時才懷疑：音樂有自己的聲音，代表其他聲音是真的別人（例如連續來訊息的提示音）
+                bool looksLikeLoop = !musicHeard && lastPlayAt.TryGetValue(candidate, out lp) && now - lp < LoopWindowMs
+                    && lastQuickQuiet.TryGetValue(candidate, out quick) && quick;
+                if (looksLikeLoop)
                 {
                     int c; loopCount.TryGetValue(candidate, out c); c++; loopCount[candidate] = c;
-                    if (c >= 3) { Blocked.Add(candidate); return Command.Nothing; }
+                    lastWho.TryGetValue(candidate, out prevWho);
+                    if (c >= 2 && who != null && who == prevWho && who != "系統音效")
+                    {
+                        Learn(candidate, who);
+                        JustLearned = candidate + "|" + who;
+                        loopCount[candidate] = 0;
+                        return Command.Nothing;
+                    }
+                    if (c >= 4) { Blocked.Add(candidate); return Command.Nothing; }
                 }
                 else loopCount[candidate] = 0;
-                PausedId = candidate; pausedAt = now;
+                PausedId = candidate; pausedAt = now; pauseWho = who; firstQuietAfterPause = -1;
                 return Command.Make(CommandKind.Pause, candidate);
             }
             return Command.Nothing;
