@@ -29,6 +29,18 @@ static class LogicTests
         return cmds;
     }
 
+    static List<Command> RunW(Decider d, Settings s, ref long t, int ms, string candidate, PausedState ps, bool loud, string who, bool heard)
+    {
+        var cmds = new List<Command>();
+        for (int i = 0; i < ms; i += 100)
+        {
+            var c = d.Tick(t, s, d.PausedId != null ? null : candidate, d.PausedId != null ? ps : PausedState.None, loud, loud ? who : null, heard);
+            if (c.Kind != CommandKind.None) cmds.Add(c);
+            t += 100;
+        }
+        return cmds;
+    }
+
     static int Main()
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -43,21 +55,26 @@ static class LogicTests
         Check(!Names.SessionMatchesProcess("Chrome", "msedge", ""), "Chrome 不等於 Edge");
         Check(!Names.SessionMatchesProcess("Spotify.exe", "Discord", ""), "Spotify 不等於 Discord");
         Check(!Names.SessionMatchesProcess("", "chrome", ""), "空的 ID 不配對");
+        Check(Names.SessionMatchesProcess("Telegram.TelegramDesktop", "Telegram", ""), "Telegram.TelegramDesktop = Telegram（2026-12-12 誤暫停的原因）");
+        Check(Names.SessionMatchesProcess("com.squirrel.Discord.Discord", "Discord", ""), "com.squirrel.Discord.Discord = Discord");
+        Check(!Names.SessionMatchesProcess("Telegram.TelegramDesktop", "Discord", ""), "Telegram 不等於 Discord");
+        Check(!Names.SessionMatchesProcess("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", "msedge", ""), "媒體播放器不等於 Edge");
+        Check(!Names.SessionMatchesProcess("Chrome", "chr", ""), "太短的名字不亂配對");
 
         Console.WriteLine("什麼算「其他聲音」");
         string who;
-        Check(!Decider.OtherIsLoud(new List<SoundSource> { Src("chrome", 0.5f) }, "Chrome", s, 1, out who), "音樂自己的聲音不算");
-        Check(Decider.OtherIsLoud(new List<SoundSource> { Src("chrome", 0.5f), Src("Discord", 0.2f) }, "Chrome", s, 1, out who) && who == "Discord", "Discord 有聲音 → 算，而且記得是誰");
-        Check(!Decider.OtherIsLoud(new List<SoundSource> { Src("Discord", 0.005f) }, "Chrome", s, 1, out who), "低於門檻的雜訊不算");
+        Check(!Decider.OtherIsLoud(new List<SoundSource> { Src("chrome", 0.5f) }, "Chrome", s, 1, null, out who), "音樂自己的聲音不算");
+        Check(Decider.OtherIsLoud(new List<SoundSource> { Src("chrome", 0.5f), Src("Discord", 0.2f) }, "Chrome", s, 1, null, out who) && who == "Discord", "Discord 有聲音 → 算，而且記得是誰");
+        Check(!Decider.OtherIsLoud(new List<SoundSource> { Src("Discord", 0.005f) }, "Chrome", s, 1, null, out who), "低於門檻的雜訊不算");
         var muted = Src("Discord", 0.5f); muted.Muted = true;
-        Check(!Decider.OtherIsLoud(new List<SoundSource> { muted }, "Chrome", s, 1, out who), "被靜音的程式不算");
-        Check(Decider.OtherIsLoud(new List<SoundSource> { Sys(0.3f) }, "Chrome", s, 1, out who) && who == "系統音效", "Windows 通知音預設算");
+        Check(!Decider.OtherIsLoud(new List<SoundSource> { muted }, "Chrome", s, 1, null, out who), "被靜音的程式不算");
+        Check(Decider.OtherIsLoud(new List<SoundSource> { Sys(0.3f) }, "Chrome", s, 1, null, out who) && who == "系統音效", "Windows 通知音預設算");
         var noSys = Settings.Parse("include_system_sounds=false");
-        Check(!Decider.OtherIsLoud(new List<SoundSource> { Sys(0.3f) }, "Chrome", noSys, 1, out who), "關掉系統音效後不算");
+        Check(!Decider.OtherIsLoud(new List<SoundSource> { Sys(0.3f) }, "Chrome", noSys, 1, null, out who), "關掉系統音效後不算");
         var ign = Settings.Parse("ignore_processes=Discord.exe, teams");
-        Check(!Decider.OtherIsLoud(new List<SoundSource> { Src("Discord", 0.5f), Src("Teams", 0.5f) }, "Chrome", ign, 1, out who), "ignore_processes 裡的程式不算");
+        Check(!Decider.OtherIsLoud(new List<SoundSource> { Src("Discord", 0.5f), Src("Teams", 0.5f) }, "Chrome", ign, 1, null, out who), "ignore_processes 裡的程式不算");
         var self = Src("MusicYield", 0.5f); self.Pid = 42;
-        Check(!Decider.OtherIsLoud(new List<SoundSource> { self }, "Chrome", s, 42, out who), "自己這個程式不算");
+        Check(!Decider.OtherIsLoud(new List<SoundSource> { self }, "Chrome", s, 42, null, out who), "自己這個程式不算");
 
         Console.WriteLine("選哪一個當音樂");
         var since = new Dictionary<string, long>();
@@ -139,6 +156,47 @@ static class LogicTests
                 Run(d, s, ref t, 10000, "Chrome", PausedState.None, false);
             }
             Check(!d.Blocked.Contains("Chrome") && pauses == 6, "間隔出現的通知音每次都暫停（" + pauses + " 次），不會被停止控制");
+        }
+
+        Console.WriteLine("自動學習：其實是音樂自己的聲音");
+        {
+            // 重現 2026-12-12 的紀錄：一暫停聲音就停、一接播約 1.7 秒後又出聲，一直循環
+            var d = new Decider(); long t = 0; int pauses = 0;
+            for (int round = 0; round < 8; round++)
+            {
+                foreach (var c in RunW(d, s, ref t, 1700, "Odd.MusicApp", PausedState.Paused, false, null, false)) { }
+                bool stillCounted = d.LearnedFor("Odd.MusicApp") == null; // 程式裡學到後 OtherIsLoud 就不算它
+                foreach (var c in RunW(d, s, ref t, 300, "Odd.MusicApp", PausedState.Paused, stillCounted, "oddplayer", !stillCounted)) if (c.Kind == CommandKind.Pause) pauses++;
+                foreach (var c in RunW(d, s, ref t, 2200, "Odd.MusicApp", PausedState.Paused, false, null, false)) { }
+            }
+            var learned = d.LearnedFor("Odd.MusicApp");
+            Check(learned != null && learned.Contains("oddplayer"), "循環幾次後學到 oddplayer 就是音樂自己");
+            Check(pauses <= 2, "最多只誤暫停 2 次就停手（實際 " + pauses + " 次）");
+            Check(!d.Blocked.Contains("Odd.MusicApp"), "學會之後音樂照常受控制，不是直接放棄");
+            var src = new List<SoundSource> { Src("oddplayer", 0.5f) };
+            Check(!Decider.OtherIsLoud(src, "Odd.MusicApp", s, 1, learned, out who), "學到之後，它的聲音不再算其他聲音");
+            Check(Decider.OtherIsLoud(new List<SoundSource> { Src("oddplayer", 0.5f), Src("Discord", 0.5f) }, "Odd.MusicApp", s, 1, learned, out who) && who == "Discord", "學到之後，真正的其他聲音還是會暫停");
+        }
+        {
+            // 在 Chrome 聽歌時連續來 Discord 訊息：音樂自己有聲音 → 不可以把 Discord 學成音樂
+            var d = new Decider(); long t = 0; int pauses = 0;
+            for (int round = 0; round < 6; round++)
+            {
+                foreach (var c in RunW(d, s, ref t, 500, "Chrome", PausedState.Paused, true, "Discord", true)) if (c.Kind == CommandKind.Pause) pauses++;
+                RunW(d, s, ref t, 2200, "Chrome", PausedState.Paused, false, null, true);
+                RunW(d, s, ref t, 500, "Chrome", PausedState.None, false, null, true);
+            }
+            Check(d.LearnedFor("Chrome") == null && !d.Blocked.Contains("Chrome") && pauses == 6, "連續訊息提示音每次都暫停（" + pauses + " 次），不會被誤學");
+        }
+        {
+            // 真的別人在講話（暫停後聲音沒有馬上停）→ 不算循環
+            var d = new Decider(); long t = 0; int pauses = 0;
+            for (int round = 0; round < 5; round++)
+            {
+                foreach (var c in RunW(d, s, ref t, 3000, "X.Player", PausedState.Paused, true, "LINE", false)) if (c.Kind == CommandKind.Pause) pauses++;
+                RunW(d, s, ref t, 2200, "X.Player", PausedState.Paused, false, null, false);
+            }
+            Check(d.LearnedFor("X.Player") == null && pauses == 5, "LINE 通話斷斷續續：每次都暫停（" + pauses + " 次），不會被誤學");
         }
 
         Console.WriteLine("設定檔");

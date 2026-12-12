@@ -95,11 +95,43 @@ namespace MusicYield
             return t;
         }
 
+        // 自動學到的「音樂 → 發聲程式」存在 learned.txt，一行一筆：音樂ID|程式名稱
+        static string LearnedPath { get { return Path.Combine(baseDir, "learned.txt"); } }
+
+        static void LoadLearned(Decider d)
+        {
+            try
+            {
+                if (!File.Exists(LearnedPath)) return;
+                foreach (var line in File.ReadAllLines(LearnedPath, Encoding.UTF8))
+                {
+                    var t = line.Trim();
+                    if (t.Length == 0 || t.StartsWith("#")) continue;
+                    int bar = t.LastIndexOf('|');
+                    if (bar > 0) d.Learn(t.Substring(0, bar), t.Substring(bar + 1));
+                }
+            }
+            catch (Exception e) { Log.Write("讀取 learned.txt 失敗：" + e.Message); }
+        }
+
+        static void SaveLearned(Decider d)
+        {
+            try
+            {
+                var sb = new StringBuilder("# 音樂讓路自動學到的：左邊的音樂，聲音其實是右邊的程式發出的。刪掉這行就會忘記。\r\n");
+                foreach (var kv in d.Learned)
+                    foreach (var p in kv.Value) sb.Append(kv.Key).Append('|').Append(p).Append("\r\n");
+                File.WriteAllText(LearnedPath, sb.ToString(), new UTF8Encoding(true));
+            }
+            catch (Exception e) { Log.Write("儲存 learned.txt 失敗：" + e.Message); }
+        }
+
         static void Worker()
         {
             var audio = new AudioMonitor();
             var media = new MediaControl();
             var decider = new Decider();
+            LoadLearned(decider);
             var since = new Dictionary<string, long>();
             int selfPid = Process.GetCurrentProcess().Id;
             var clock = Stopwatch.StartNew();
@@ -129,11 +161,19 @@ namespace MusicYield
 
                     var sources = audio.Snapshot();
                     string who;
-                    bool loud = Decider.OtherIsLoud(sources, musicId, s, selfPid, out who);
+                    bool loud = Decider.OtherIsLoud(sources, musicId, s, selfPid, decider.LearnedFor(musicId), out who);
                     if (loud) lastWho = who;
 
                     int blockedBefore = decider.Blocked.Count;
-                    var cmd = decider.Tick(now, s, candidate, ps, loud);
+                    bool heard = Decider.MusicIsHeard(sources, musicId, s, decider.LearnedFor(musicId));
+                    var cmd = decider.Tick(now, s, candidate, ps, loud, who, heard);
+                    if (decider.JustLearned != null)
+                    {
+                        var parts = decider.JustLearned.Split('|');
+                        Log.Write("學到了：" + parts[1] + " 的聲音就是 " + parts[0] + " 自己的聲音，之後不會再因為它暫停。");
+                        SaveLearned(decider);
+                        decider.JustLearned = null;
+                    }
                     if (decider.Blocked.Count > blockedBefore)
                         Log.Write("停止控制 " + candidate + "：它一接播就又有聲音，可能是辨認錯了音樂是哪個程式。可在設定檔 ignore_processes 加入干擾的程式。");
 

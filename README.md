@@ -52,4 +52,6 @@ Chrome 與 Edge 擴充功能。在同一個瀏覽器的兩個分頁分別播放�
 | `ignore_processes` | 空 | 不理會的程式，例如 `discord,teams` |
 | `music_apps` | 空 | 指定哪個是音樂，例如 `spotify` |
 
+如果某個播放程式的聲音被誤當成「其他聲音」（一直暫停又接播），音樂讓路會在循環 2 次後自動學會，記在 `windows\bin\learned.txt`，之後不再誤判。想讓它忘記，刪掉那一行即可。
+
 出問題時看選單「查看紀錄」。
