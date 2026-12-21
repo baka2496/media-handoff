@@ -1,10 +1,41 @@
-# 影音接播
+# 影音接播 ＆ 音樂讓路（Media Handoff）
 
-Chrome 與 Edge 擴充功能。在同一個瀏覽器的兩個分頁分別播放音樂和影片。影片開始時，擴充功能會暫停正在播放的音樂。等影片暫停、播完或關閉，音樂就從原進度接著播。
+![Chrome / Edge](https://img.shields.io/badge/Browser-Chrome_%2F_Edge_(MV3)-4285F4?logo=googlechrome&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-MusicYield_(C%23)-0078D6?logo=windows&logoColor=white)
+![Local Only](https://img.shields.io/badge/Privacy-100%25_Local-10B981)
+
+> **聽歌聽到一半突然點開影片、開遊戲或有人打電話來？這個專案會在其他聲音出現時自動暫停音樂，等對方安靜或影片播完後再從原進度無縫接播！**
+
+![影音接播與音樂讓路雙層運作架構](docs/overview.png)
+
+## 兩個工具一次搞定所有情境
+
+| 工具 | 適用範圍 | 怎麼運作 |
+| --- | --- | --- |
+| **瀏覽器擴充功能「影音接播」** | Chrome 與 Microsoft Edge 內的不同分頁 | 自動辨識 YouTube Music（一般 YouTube 分頁也可一鍵指定為音樂）；其他分頁開始播有聲影片就暫停音樂，影片暫停、播完或關閉後接播，並略過靜音影片。 |
+| **Windows 小程式「音樂讓路（`MusicYield.exe`）」** | 整台電腦的跨軟體聲音 | 只要遊戲、Discord、LINE 通話、本機播放器或系統通知音出聲超過 0.03 秒就暫停音樂，安靜 0.4 秒後自動續播；**絕不會誤停你正在看的影片**，誤判循環 2 次還會自動學習避開。 |
+
+```mermaid
+flowchart LR
+    subgraph B["瀏覽器內（Chrome / Edge 擴充功能）"]
+        V1["影片分頁開始播放
+(非靜音)"] -->|"自動暫停"| M1["音樂分頁
+(YouTube Music / 指定分頁)"]
+        V1 -->|"暫停 / 播完 / 關閉"| M1
+    end
+    subgraph W["整台 Windows（系統匣程式 MusicYield）"]
+        S2["遊戲 / 通話 / 播放器 / 通知音
+持續 > 30ms"] -->|"透過 SMTC 暫停"| M2["背景音樂軟體
+(Spotify / YT Music 等)"]
+        S2 -->|"安靜達 400ms"| M2
+    end
+```
+
+兩者可以同時開啟、互不打架；所有設定與狀態皆留在本機。
 
 ## 安裝
 
-1. [下載安裝用 ZIP](https://github.com/baka9881/media-handoff/releases/latest/download/media-handoff.zip)，右鍵選「解壓縮全部」。
+1. [下載安裝用 ZIP](https://github.com/baka2496/media-handoff/releases/latest/download/media-handoff.zip)，右鍵選「解壓縮全部」。
 2. 在 Chrome 的網址列輸入 `chrome://extensions`，或在 Edge 輸入 `edge://extensions`。
 3. 打開「開發人員模式」，點「載入未封裝項目」或「載入解壓縮的擴充功能」。選取剛解壓縮的資料夾，也就是打開後能直接看見 `manifest.json` 的那一層。可以從檔案總管複製這個資料夾的路徑，再貼到選取視窗的網址列。
 4. 重新整理已開著的音樂和影片分頁。可以從工具列的擴充功能選單釘選「影音接播」。
