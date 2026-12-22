@@ -1,15 +1,19 @@
+// A video that ended or is being swapped may be followed by the next one, so wait before resuming.
 const RESUME_DELAY = 550;
+// A video someone paused, or whose tab was closed, is really over. Only absorb event jitter.
+const QUICK_RESUME_DELAY = 60;
 const PAUSE_CHECK_DELAY = 180;
 const CONNECT_TIMEOUT = 1500;
 const ALL_SITES = ['http://*/*', 'https://*/*'];
 const initialState = Promise.all([
   chrome.storage.local.get({ enabled: true }),
   chrome.storage.session.get({ frames: {}, musicTabs: {}, connectedOpenTabs: false })
-]).then(([preferences, session]) => ({ ...preferences, ...session, lastBlocked: 0, failedPauses: new Set() }));
+]).then(([preferences, session]) => ({ ...preferences, ...session, lastBlocked: 0, failedPauses: new Set(), quickResume: false }));
 
 let queue = Promise.resolve();
 let resumeTimer;
-let resumeAt = 0;
+let resumeSince = 0;
+let badgeTurn = 0;
 
 function enqueue(task) {
   const result = queue.then(async () => task(await initialState));
@@ -89,7 +93,15 @@ async function checkConnections(live, currentTab) {
   };
 }
 
-async function reconcile(state, currentTab) {
+async function showBadge(state, pauseFailed, held, disconnected) {
+  const warning = pauseFailed || disconnected;
+  const badge = !state.enabled ? 'OFF' : warning ? '!' : held ? String(held) : '';
+  const color = !state.enabled ? '#5b6272' : warning ? '#ab421e' : '#18746d';
+  await chrome.action.setBadgeBackgroundColor({ color });
+  await chrome.action.setBadgeText({ text: badge });
+}
+
+async function reconcile(state, currentTab, forPopup = false) {
   const live = await Promise.all(Object.values(state.frames).map(async frame => ({
     ...frame,
     musicTab: isMusicTab(state, frame.tabId, frame.origin),
@@ -118,15 +130,15 @@ async function reconcile(state, currentTab) {
   const ready = live.filter(frame => frame.media?.held && !shouldPause(frame));
   clearTimeout(resumeTimer);
   if (!ready.length) {
-    resumeAt = 0;
+    resumeSince = 0;
   } else {
-    resumeAt ||= Date.now() + RESUME_DELAY;
-    const remaining = resumeAt - Date.now();
+    resumeSince ||= Date.now();
+    const remaining = resumeSince + (state.quickResume ? QUICK_RESUME_DELAY : RESUME_DELAY) - Date.now();
     if (!state.enabled || remaining <= 0) {
       await Promise.all(ready.map(async frame => {
         frame.media = await ask(frame, { type: 'resumeMusic' });
       }));
-      resumeAt = 0;
+      resumeSince = 0;
     } else {
       resumeTimer = setTimeout(() => enqueue(reconcile), remaining);
     }
@@ -139,12 +151,17 @@ async function reconcile(state, currentTab) {
   }
 
   await chrome.storage.session.set({ frames: state.frames });
-  const health = state.enabled ? await checkConnections(live, currentTab) : {};
-  const warning = pauseFailed || health.disconnected;
-  const badge = !state.enabled ? 'OFF' : warning ? '!' : heldTabs.size ? String(heldTabs.size) : '';
-  const color = !state.enabled ? '#5b6272' : warning ? '#ab421e' : '#18746d';
-  await chrome.action.setBadgeBackgroundColor({ color });
-  await chrome.action.setBadgeText({ text: badge });
+  const turn = ++badgeTurn;
+  const checked = (state.enabled ? checkConnections(live, currentTab) : Promise.resolve({})).then(async result => {
+    if (turn === badgeTurn) await showBadge(state, pauseFailed, heldTabs.size, result.disconnected);
+    return result;
+  });
+  // Only the popup needs the answer. Anything else waiting here would delay the next pause or resume.
+  if (!forPopup) {
+    checked.catch(error => console.error(error));
+    return;
+  }
+  const health = await checked;
   return { videos: videoTabs.size, held: heldTabs.size, pauseFailed, ...health };
 }
 
@@ -164,7 +181,7 @@ async function popupState(state, message) {
   }
 
   return {
-    ...await reconcile(state, tab),
+    ...await reconcile(state, tab, true),
     enabled: state.enabled,
     canMark: Boolean(origin),
     autoMusic: isMusicSite(origin),
@@ -180,6 +197,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     const origin = originOf(tab.url) || originOf(sender.url);
     enqueue(async state => {
       state.frames[documentId] = { tabId: tab.id, documentId, origin };
+      if (message.stopped) state.quickResume = message.stopped === 'paused';
       await reconcile(state);
     });
   } else if (message.type === 'resumeBlocked' && sender.tab && sender.documentId) {
@@ -199,6 +217,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 chrome.tabs.onRemoved.addListener(tabId => enqueue(async state => {
   const removed = Object.values(state.frames).filter(frame => frame.tabId === tabId);
   for (const frame of removed) delete state.frames[frame.documentId];
+  if (removed.length) state.quickResume = true;
   if (state.musicTabs[tabId]) {
     delete state.musicTabs[tabId];
     await chrome.storage.session.set({ musicTabs: state.musicTabs });

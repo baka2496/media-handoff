@@ -51,8 +51,10 @@ function toneWav() {
   for (let i = 0; i < samples; i++) wav.writeInt16LE(Math.sin(i * 440 * 2 * Math.PI / rate) * 32767 * LEVEL, 44 + i * 2);
   return wav;
 }
+// 記下每次播放、暫停的時間，用來量反應速度
+const record = '<script>window.events = []; for (const type of ["play", "pause"]) media.addEventListener(type, () => events.push({ type, at: Date.now() }));</script>';
 const pages = {
-  '/music': '<!doctype html><title>測試音樂</title><audio id="media" src="/tone.wav" loop autoplay></audio>',
+  '/music': '<!doctype html><title>測試音樂</title><audio id="media" src="/tone.wav" loop autoplay></audio>' + record,
   '/video': `<!doctype html><title>測試影片</title><video id="media" autoplay></video><script>
     const canvas = Object.assign(document.createElement('canvas'), { width: 64, height: 64 });
     const paint = canvas.getContext('2d');
@@ -61,7 +63,7 @@ const pages = {
     const volume = audio.createGain(); volume.gain.value = ${LEVEL};
     tone.connect(volume).connect(out); tone.start();
     media.srcObject = new MediaStream([...canvas.captureStream(25).getTracks(), ...out.stream.getTracks()]);
-  </script>`
+  </script>` + record
 };
 
 // ---- 用管線（pipe）控制 Chrome，不需要另外安裝套件 ----
@@ -227,6 +229,48 @@ test('擴充功能裝好之前就開著的分頁，不用重新整理就能連�
     await until(() => paused(music), '音樂再次暫停');
     await video.run('media.pause()');
     await until(() => playing(music), '音樂再次接播');
+  });
+
+  await t.test('反應夠快：影片一播就停、按暫停就接播', async t => {
+    await music.run('events.length = 0');
+    await video.run('events.length = 0');
+    for (let round = 0; round < 5; round++) {
+      await video.run('media.play()');
+      await sleep(600);
+      await video.run('media.pause()');
+      await sleep(900);
+    }
+    const [heard, seen] = await Promise.all([music.run('events'), video.run('events')]);
+    const median = (cause, effect) => {
+      const waits = seen.filter(event => event.type === cause)
+        .map(event => (heard.find(other => other.type === effect && other.at >= event.at)?.at ?? Infinity) - event.at)
+        .sort((a, b) => a - b);
+      assert.equal(waits.length, 5);
+      return waits[2];
+    };
+    const pause = median('play', 'pause'), resume = median('pause', 'play');
+    t.diagnostic(`影片開始 → 音樂暫停 ${pause} 毫秒；影片暫停 → 音樂接播 ${resume} 毫秒（5 次的中位數）`);
+    assert.ok(pause < 200, `暫停太慢：${pause} 毫秒`);
+    assert.ok(resume < 300, `接播太慢：${resume} 毫秒`);
+  });
+
+  await t.test('影片換下一部的短暫空檔，音樂不會冒出來', async () => {
+    await video.run('media.play()');
+    await until(() => paused(music), '音樂暫停');
+    await music.run('events.length = 0');
+    await video.run(`{ const next = media.srcObject; media.srcObject = null;
+      setTimeout(() => { media.srcObject = next; media.play(); }, 250); }`);
+    await sleep(1000);
+    assert.deepEqual(await music.run('events.map(event => event.type)'), []);
+    await video.run('media.pause()');
+    await until(() => playing(music), '音樂接播');
+  });
+
+  await t.test('直接關掉影片分頁，音樂也會接播', async () => {
+    const other = await openPlaying('/video');
+    await until(() => paused(music), '音樂暫停');
+    await other.close();
+    await until(() => playing(music), '音樂接播', 2000);
   });
 
   await t.test('使用者自己暫停的音樂，不會被亂接播', async () => {

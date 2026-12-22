@@ -12,6 +12,7 @@
   const held = new Map();
   let available = true;
   let lastReport = '';
+  let stopped = 'ended';
   let heartbeat;
   let pending = false;
 
@@ -43,9 +44,9 @@
     return state;
   }
 
-  function send(type) {
+  function send(type, details) {
     try {
-      chrome.runtime.sendMessage({ type }).catch(() => {});
+      chrome.runtime.sendMessage({ type, ...details }).catch(() => {});
     } catch {
       // The extension can be reloaded while this page is still open.
     }
@@ -57,10 +58,11 @@
 
   function report() {
     const state = snapshot();
-    const next = state && (state.audio || state.video || state.held) ? JSON.stringify(state) : '';
+    const active = Boolean(state && (state.audio || state.video || state.held));
+    const next = active ? JSON.stringify(state) : lastReport && stopped;
     if (next !== lastReport) {
       lastReport = next;
-      send('mediaChanged');
+      send('mediaChanged', active ? {} : { stopped });
     }
     if (state?.held && heartbeat === undefined) {
       // Recheck after an embedded player disappears without a final media event.
@@ -94,6 +96,9 @@
       if (!(media instanceof HTMLMediaElement)) return;
       mediaElements.add(media);
       if (name === 'emptied' || name === 'ended' || name === 'error') held.delete(media);
+      // "paused": someone stopped or muted it on purpose. "ended": it ran out or is being replaced.
+      if (name === 'pause' || name === 'volumechange') stopped = media.ended || media.seeking ? 'ended' : 'paused';
+      else if (name === 'emptied' || name === 'ended' || name === 'error') stopped = 'ended';
       scheduleReport();
     }, { capture: true, signal });
   }
@@ -108,6 +113,7 @@
       if (media.isConnected) continue;
       mediaElements.delete(media);
       held.delete(media);
+      stopped = 'ended';
       removed = true;
     }
     if (removed || previous !== mediaElements.size) scheduleReport();
@@ -116,6 +122,7 @@
 
   addEventListener('pagehide', () => {
     available = false;
+    stopped = 'ended';
     held.clear();
     report();
   }, { signal });
