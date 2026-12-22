@@ -73,15 +73,19 @@ async function checkConnections(live, currentTab) {
   if (currentTab?.status === 'complete' && originOf(currentTab.url)) targets.add(currentTab.id);
 
   const missing = new Set();
+  let reconnected = false;
   await Promise.all([...targets].map(async tabId => {
     if (connected.has(tabId)) return;
-    if (!await ask({ tabId }, { type: 'readMedia' }) && !await connect(tabId)) missing.add(tabId);
+    if (await ask({ tabId }, { type: 'readMedia' })) return;
+    if (await connect(tabId)) reconnected = true;
+    else missing.add(tabId);
   }));
   const disconnected = playingTabs.filter(tab => missing.has(tab.id));
   return {
     disconnected: disconnected.length,
     disconnectedTitles: disconnected.map(tab => tab.title).filter(Boolean),
-    currentDisconnected: missing.has(currentTab?.id)
+    currentDisconnected: missing.has(currentTab?.id),
+    reconnected
   };
 }
 
@@ -182,7 +186,12 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     enqueue(state => { state.lastBlocked = Date.now(); });
   } else if (sender.url === chrome.runtime.getURL('popup.html') &&
       ['getPopup', 'checkHealth', 'setEnabled', 'setMusicTab'].includes(message.type)) {
-    enqueue(state => popupState(state, message)).then(reply, () => reply(null));
+    enqueue(state => popupState(state, message))
+      // A tab that was just connected reports what it is playing right after; read again so the
+      // popup shows that instead of the state from before the connection.
+      .then(result => result.reconnected ?
+        enqueue(state => popupState(state, { type: 'getPopup', tabId: message.tabId })) : result)
+      .then(reply, () => reply(null));
     return true;
   }
 });
