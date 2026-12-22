@@ -189,6 +189,8 @@ namespace MusicYield
         public readonly HashSet<string> Blocked = new HashSet<string>(); // 自己跟自己打架、又學不會的音樂
         // 自動學到的：這個音樂的聲音其實是哪些程式發出的（例如 Telegram.TelegramDesktop → telegram）
         public readonly Dictionary<string, HashSet<string>> Learned = new Dictionary<string, HashSet<string>>();
+        // 聽過「它自己的程式」出聲的音樂：來源已經確定，別的程式的聲音就一定是別人，不必再猜
+        readonly HashSet<string> ownSound = new HashSet<string>();
         public string JustLearned;       // 剛學到的「音樂|程式」，給外面寫紀錄、存檔
         readonly Dictionary<string, long> lastPlayAt = new Dictionary<string, long>();
         readonly Dictionary<string, bool> lastQuickQuiet = new Dictionary<string, bool>();
@@ -210,6 +212,14 @@ namespace MusicYield
             HashSet<string> set;
             if (!Learned.TryGetValue(musicId, out set)) { set = new HashSet<string>(); Learned[musicId] = set; }
             set.Add(Names.Normalize(process));
+        }
+
+        // 聽到音樂自己的程式出聲時呼叫。之前若猜錯、學到別的程式，在這裡忘掉；有忘掉東西就回傳 true
+        public bool NoteOwnSound(string musicId)
+        {
+            if (musicId == null) return false;
+            ownSound.Add(musicId);
+            return Learned.Remove(musicId);
         }
 
         public bool WaitingForQuiet { get { return waitForQuiet; } }
@@ -337,7 +347,8 @@ namespace MusicYield
                 // 防呆：上次一暫停那個聲音就停、一接播它又馬上出現 → 那個聲音其實就是音樂自己
                 long lp; bool quick; string prevWho;
                 // 只在「聽不到音樂自己的聲音」時才懷疑：音樂有自己的聲音，代表其他聲音是真的別人（例如連續來訊息的提示音）
-                bool looksLikeLoop = !musicHeard && lastPlayAt.TryGetValue(candidate, out lp) && now - lp < LoopWindowMs
+                // 剛接播的瞬間音樂常常還沒出聲，所以只要「曾經」聽過它自己的聲音就不懷疑（2026-12-21 把 GGnet 誤認成 Chrome）
+                bool looksLikeLoop = !musicHeard && !ownSound.Contains(candidate) && lastPlayAt.TryGetValue(candidate, out lp) && now - lp < LoopWindowMs
                     && lastQuickQuiet.TryGetValue(candidate, out quick) && quick;
                 if (looksLikeLoop)
                 {

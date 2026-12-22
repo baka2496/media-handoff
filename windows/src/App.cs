@@ -171,6 +171,12 @@ namespace MusicYield
                     string musicId = decider.PausedId != null ? decider.PausedId : candidate;
 
                     var sources = audio.Snapshot();
+                    // 只看名字直接對得上的程式（不算自動學到的）
+                    if (Decider.MusicIsHeard(sources, musicId, s, null) && decider.NoteOwnSound(musicId))
+                    {
+                        Log.Write("更正：" + musicId + " 有自己的聲音，之前自動學到的其他程式不算它的，已忘掉。");
+                        SaveLearned(decider);
+                    }
                     string who;
                     bool loud = Decider.OtherIsLoud(sources, musicId, s, selfPid, decider.LearnedFor(musicId), out who);
                     if (loud) lastWho = who;

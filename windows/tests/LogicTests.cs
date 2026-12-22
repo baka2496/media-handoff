@@ -201,6 +201,30 @@ static class LogicTests
             }
             Check(d.LearnedFor("Chrome") == null && !d.Blocked.Contains("Chrome") && pauses == 6, "連續訊息提示音每次都暫停（" + pauses + " 次），不會被誤學");
         }
+        foreach (bool everHeard in new[] { false, true })
+        {
+            // 重現 2026-12-21 23:18 的紀錄：在 Chrome 聽歌、GGnet 短音效每隔幾秒響一次，響的瞬間 Chrome 剛接播還沒出聲
+            var fast = new Settings();
+            var d = new Decider(); long t = 0; int pauses = 0;
+            if (everHeard) d.NoteOwnSound("Chrome");
+            for (int round = 0; round < 10; round++)
+                for (int i = 0; i < 2500; i += 20, t += 20)
+                {
+                    var learned = d.LearnedFor("Chrome");
+                    bool loud = i < 200 && !(learned != null && learned.Contains("ggnet"));
+                    var c = d.Tick(t, fast, d.PausedId != null ? null : "Chrome", d.PausedId != null ? PausedState.Paused : PausedState.None, loud, loud ? "GGnet" : null, false);
+                    if (c.Kind == CommandKind.Pause) pauses++;
+                }
+            if (everHeard) Check(d.LearnedFor("Chrome") == null && !d.Blocked.Contains("Chrome") && pauses == 10, "聽過 Chrome 自己的聲音 → GGnet 每次響都暫停（" + pauses + " / 10 次），不會被誤學");
+            else Check(d.LearnedFor("Chrome") != null && pauses < 10, "對照：沒聽過 Chrome 的聲音時會被誤學（只暫停 " + pauses + " / 10 次），確認這個測試抓得到問題");
+        }
+        {
+            // 之前已經學錯的，聽到音樂自己的聲音後自動忘掉；別的音樂學到的不受影響
+            var d = new Decider(); d.Learn("Chrome", "GGnet"); d.Learn("Odd.MusicApp", "oddplayer");
+            Check(d.NoteOwnSound("Chrome") && d.LearnedFor("Chrome") == null, "之前誤學的 Chrome|ggnet 會自動忘掉");
+            Check(!d.NoteOwnSound("Chrome") && d.LearnedFor("Odd.MusicApp") != null, "只忘掉一次，其他正確學到的保留");
+            Check(!Decider.MusicIsHeard(new List<SoundSource> { Src("oddplayer", 0.5f) }, "Odd.MusicApp", s, null), "靠學習才對得上的程式，不算「音樂自己的聲音」，不會被誤刪");
+        }
         {
             // 真的別人在講話（暫停後聲音沒有馬上停）→ 不算循環
             var d = new Decider(); long t = 0; int pauses = 0;
