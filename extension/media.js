@@ -1,4 +1,12 @@
 (() => {
+  // The page load and background.js can both add this file; run it once per page.
+  if (globalThis.mediaHandoffConnected) return;
+  globalThis.mediaHandoffConnected = true;
+
+  const TAKEOVER = 'media-handoff-takeover';
+  const HELD = 'media-handoff-held';
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   const selector = 'audio, video';
   const mediaElements = new Set();
   const held = new Map();
@@ -43,6 +51,10 @@
     }
   }
 
+  function hold(media) {
+    held.set(media, { source: media.currentSrc, stream: media.srcObject, page: location.href });
+  }
+
   function report() {
     const state = snapshot();
     const next = state && (state.audio || state.video || state.held) ? JSON.stringify(state) : '';
@@ -83,10 +95,10 @@
       mediaElements.add(media);
       if (name === 'emptied' || name === 'ended' || name === 'error') held.delete(media);
       scheduleReport();
-    }, true);
+    }, { capture: true, signal });
   }
 
-  new MutationObserver(changes => {
+  const observer = new MutationObserver(changes => {
     const previous = mediaElements.size;
     for (const change of changes) {
       for (const node of change.addedNodes) discover(node);
@@ -99,17 +111,18 @@
       removed = true;
     }
     if (removed || previous !== mediaElements.size) scheduleReport();
-  }).observe(document, { childList: true, subtree: true });
+  });
+  observer.observe(document, { childList: true, subtree: true });
 
   addEventListener('pagehide', () => {
     available = false;
     held.clear();
     report();
-  });
+  }, { signal });
   addEventListener('pageshow', () => {
     available = true;
     report();
-  });
+  }, { signal });
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.id !== chrome.runtime.id || !available) return;
@@ -118,9 +131,8 @@
       for (const media of mediaElements) {
         const type = kind(media);
         if (!type || (type === 'video' && !message.musicTab)) continue;
-        const saved = { source: media.currentSrc, stream: media.srcObject, page: location.href };
         media.pause();
-        if (media.paused) held.set(media, saved);
+        if (media.paused) hold(media);
       }
     } else if (message.type === 'resumeMusic') {
       for (const [media, saved] of held) {
@@ -139,6 +151,24 @@
     scheduleReport();
   });
 
+  // After the extension reloads, the copy it left in this page can no longer reach it. The new
+  // copy announces itself; the old one hands over the music it paused, then shuts down.
+  document.addEventListener(TAKEOVER, () => {
+    if (chrome.runtime?.id) return;
+    snapshot();
+    for (const media of held.keys()) media.dispatchEvent(new Event(HELD));
+    held.clear();
+    clearInterval(heartbeat);
+    observer.disconnect();
+    lifetime.abort();
+  }, { signal });
+
   discover(document.documentElement);
+  const receive = event => {
+    if (mediaElements.has(event.target) && event.target.paused) hold(event.target);
+  };
+  document.addEventListener(HELD, receive, true);
+  document.dispatchEvent(new Event(TAKEOVER));
+  document.removeEventListener(HELD, receive, true);
   report();
 })();

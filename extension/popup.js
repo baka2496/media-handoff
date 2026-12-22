@@ -31,7 +31,10 @@ async function update(message = { type: 'getPopup' }) {
     if (!state.enabled) status.textContent = '自動接播已關閉';
     else if (state.pauseFailed) status.textContent = '已偵測到影片，但音樂仍在播放。可重新檢查，或先手動暫停音樂。';
     else if (state.currentDisconnected) status.textContent = '這個分頁未連線，請重新整理網頁並確認擴充功能的網站存取權。';
-    else if (state.disconnected) status.textContent = `有 ${state.disconnected} 個播放聲音的分頁未連線，請重新整理該分頁。`;
+    else if (state.disconnected) {
+      const titles = (state.disconnectedTitles || []).map(title => `「${title}」`).join('');
+      status.textContent = `有 ${state.disconnected} 個播放聲音的分頁連不上${titles}。請重新整理該分頁，並確認擴充功能的網站存取權。`;
+    }
     else if (state.held) status.textContent = `已暫停 ${state.held} 個音樂分頁`;
     else if (state.resumeBlocked) status.textContent = '瀏覽器阻止自動接播，請手動播放音樂。';
     else if (state.videos) status.textContent = `偵測到 ${state.videos} 個影片分頁`;

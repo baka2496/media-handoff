@@ -1,8 +1,10 @@
 const RESUME_DELAY = 550;
 const PAUSE_CHECK_DELAY = 180;
+const CONNECT_TIMEOUT = 1500;
+const ALL_SITES = ['http://*/*', 'https://*/*'];
 const initialState = Promise.all([
   chrome.storage.local.get({ enabled: true }),
-  chrome.storage.session.get({ frames: {}, musicTabs: {} })
+  chrome.storage.session.get({ frames: {}, musicTabs: {}, connectedOpenTabs: false })
 ]).then(([preferences, session]) => ({ ...preferences, ...session, lastBlocked: 0, failedPauses: new Set() }));
 
 let queue = Promise.resolve();
@@ -41,20 +43,44 @@ async function ask(frame, message) {
   }
 }
 
+// Chrome only adds media.js while a page loads, so tabs that were already open when the
+// extension was installed, reloaded or re-enabled need it added here.
+async function connect(tabId) {
+  let timer;
+  const timeout = new Promise(resolve => { timer = setTimeout(resolve, CONNECT_TIMEOUT); });
+  const injected = chrome.scripting.executeScript({
+    target: { tabId, allFrames: true }, files: ['media.js'], injectImmediately: true
+  }).catch(() => {});
+  await Promise.race([injected, timeout]);
+  clearTimeout(timer);
+  return ask({ tabId }, { type: 'readMedia' });
+}
+
+async function connectOpenTabs() {
+  const tabs = await chrome.tabs.query({ url: ALL_SITES, discarded: false });
+  await Promise.all(tabs.filter(tab => !tab.frozen).map(tab => connect(tab.id)));
+}
+
 async function checkConnections(live, currentTab) {
   const connected = new Set(live.filter(frame => frame.media).map(frame => frame.tabId));
   const audible = await chrome.tabs.query({ audible: true, status: 'complete' });
-  const playingTabs = audible.filter(tab => !tab.frozen && !tab.mutedInfo?.muted);
+  // With access to every site, a tab whose address is still hidden is a browser or extension
+  // page. No extension can control those, and refreshing them would not help.
+  const allSites = await chrome.permissions.contains({ origins: ALL_SITES });
+  const playingTabs = audible.filter(tab => !tab.frozen && !tab.mutedInfo?.muted &&
+    (originOf(tab.url) || !allSites));
   const targets = new Set(playingTabs.map(tab => tab.id));
   if (currentTab?.status === 'complete' && originOf(currentTab.url)) targets.add(currentTab.id);
 
   const missing = new Set();
   await Promise.all([...targets].map(async tabId => {
     if (connected.has(tabId)) return;
-    if (!await ask({ tabId }, { type: 'readMedia' })) missing.add(tabId);
+    if (!await ask({ tabId }, { type: 'readMedia' }) && !await connect(tabId)) missing.add(tabId);
   }));
+  const disconnected = playingTabs.filter(tab => missing.has(tab.id));
   return {
-    disconnected: playingTabs.filter(tab => missing.has(tab.id)).length,
+    disconnected: disconnected.length,
+    disconnectedTitles: disconnected.map(tab => tab.title).filter(Boolean),
     currentDisconnected: missing.has(currentTab?.id)
   };
 }
@@ -182,6 +208,16 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (audioChanged || (change.status === 'complete' && tab.audible) ||
         Object.values(state.frames).some(frame => frame.tabId === tabId)) await reconcile(state);
   });
+});
+
+// Session storage is emptied whenever the browser restarts or the extension is reloaded or
+// re-enabled, which is exactly when open tabs lose their connection.
+enqueue(async state => {
+  if (state.connectedOpenTabs) return;
+  state.connectedOpenTabs = true;
+  await chrome.storage.session.set({ connectedOpenTabs: true });
+  // Not awaited: a stuck tab must not hold up the others. Each page reports in by itself.
+  connectOpenTabs().catch(error => console.error(error));
 });
 
 chrome.runtime.onInstalled.addListener(() => enqueue(reconcile));
