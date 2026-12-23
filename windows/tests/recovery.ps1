@@ -13,7 +13,8 @@ Add-Type -Namespace Native -Name Thread -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern int SuspendThread(System.IntPtr h);
 '@
 
-function Get-Helper { @(Get-CimInstance Win32_Process -Filter "Name='MusicYield.exe'" | Where-Object { $_.ExecutablePath -eq $exe })[0] }
+# 只看由工作排程器啟動的那個（--auto）；手動打開的只負責交接，馬上就會關掉
+function Get-Helper { @(Get-CimInstance Win32_Process -Filter "Name='MusicYield.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -match '--auto' })[0] }
 function Write-Check($ok, $name) { if ($ok) { "  通過  $name" } else { $script:failed++; "  失敗  $name" } }
 # 等到新的一個出現，回傳花了幾秒；逾時回傳 -1
 function Wait-Helper($notPid, $timeout) {
