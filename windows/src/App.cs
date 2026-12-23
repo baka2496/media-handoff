@@ -75,6 +75,7 @@ namespace MusicYield
                 };
                 LoadSettings(true);
                 Log.Write(auto ? "啟動（由工作排程器）" : "啟動");
+                UseAllCores();
                 var worker = new Thread(Worker);
                 worker.IsBackground = true;
                 worker.SetApartmentState(ApartmentState.MTA);
@@ -109,11 +110,28 @@ namespace MusicYield
             while (!stopping)
             {
                 Thread.Sleep(5000);
+                UseAllCores();
                 bool isStuck = stuck.Check(Interlocked.Read(ref loops)), isFailing = failing.Check(Interlocked.Read(ref goodLoops));
                 if (stopping || (!isStuck && !isFailing)) continue;
                 Log.Write(isStuck ? "偵測卡住 1 分鐘，自動重新啟動" : "連續 5 分鐘讀不到聲音狀態，自動重新啟動");
                 Restart();
             }
+        }
+
+        // 遊戲加速軟體（例如 OMEN Gaming Hub）會把其他程式擠到少數幾個核心，擠滿時反應會忽快忽慢，
+        // 而且遊戲關掉後不一定會還原。這裡只解除自己的限制，不動別的程式。
+        static void UseAllCores()
+        {
+            try
+            {
+                using (var me = Process.GetCurrentProcess())
+                {
+                    long before = me.ProcessorAffinity.ToInt64();
+                    if (!Guard.WidenCores(me)) return;
+                    Log.Write("被限制只能用部分 CPU 核心（" + before.ToString("X") + "），已解除");
+                }
+            }
+            catch { }
         }
 
         static void Restart()

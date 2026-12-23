@@ -4,6 +4,8 @@ const RESUME_DELAY = 550;
 const QUICK_RESUME_DELAY = 60;
 const PAUSE_CHECK_DELAY = 180;
 const CONNECT_TIMEOUT = 1500;
+// A tab that is frozen or starved of CPU must not hold up the others.
+const ANSWER_LIMIT = 250;
 const ALL_SITES = ['http://*/*', 'https://*/*'];
 const initialState = Promise.all([
   chrome.storage.local.get({ enabled: true }),
@@ -14,6 +16,8 @@ let queue = Promise.resolve();
 let resumeTimer;
 let resumeSince = 0;
 let badgeTurn = 0;
+// Every page sends its state along with each change, so the newest one is known without asking.
+const latest = new Map();
 
 function enqueue(task) {
   const result = queue.then(async () => task(await initialState));
@@ -38,13 +42,26 @@ function isMusicTab(state, tabId, origin) {
   return isMusicSite(origin) || Boolean(origin && state.musicTabs[tabId] === origin);
 }
 
-async function ask(frame, message) {
+// null: the page is gone or has no media.js. undefined: it is too busy to answer in time, but
+// the message still reaches it, in order, once it gets going again.
+async function ask(frame, message, limit = ANSWER_LIMIT) {
   const target = frame.documentId ? { documentId: frame.documentId } : { frameId: 0 };
-  try {
-    return await chrome.tabs.sendMessage(frame.tabId, message, target);
-  } catch {
-    return null;
-  }
+  const answer = (async () => await chrome.tabs.sendMessage(frame.tabId, message, target) ?? null)()
+    .catch(() => null);
+  let timer;
+  const tooSlow = new Promise(resolve => { timer = setTimeout(resolve, limit); });
+  const result = await Promise.race([answer, tooSlow]);
+  clearTimeout(timer);
+  if (result && frame.documentId) latest.set(frame.documentId, result);
+  return result;
+}
+
+// With trust, only pages that never sent their state are asked for it.
+async function readFrame(frame, trust) {
+  const known = latest.get(frame.documentId) ?? frame.media;
+  if (trust && known) return known;
+  const answer = await ask(frame, { type: 'readMedia' });
+  return answer === undefined ? known : answer;
 }
 
 // Chrome only adds media.js while a page loads, so tabs that were already open when the
@@ -57,7 +74,7 @@ async function connect(tabId) {
   }).catch(() => {});
   await Promise.race([injected, timeout]);
   clearTimeout(timer);
-  return ask({ tabId }, { type: 'readMedia' });
+  return ask({ tabId }, { type: 'readMedia' }, CONNECT_TIMEOUT);
 }
 
 async function connectOpenTabs() {
@@ -66,7 +83,7 @@ async function connectOpenTabs() {
 }
 
 async function checkConnections(live, currentTab) {
-  const connected = new Set(live.filter(frame => frame.media).map(frame => frame.tabId));
+  const connected = new Set(live.filter(frame => frame.media !== null).map(frame => frame.tabId));
   const audible = await chrome.tabs.query({ audible: true, status: 'complete' });
   // With access to every site, a tab whose address is still hidden is a browser or extension
   // page. No extension can control those, and refreshing them would not help.
@@ -80,9 +97,11 @@ async function checkConnections(live, currentTab) {
   let reconnected = false;
   await Promise.all([...targets].map(async tabId => {
     if (connected.has(tabId)) return;
-    if (await ask({ tabId }, { type: 'readMedia' })) return;
-    if (await connect(tabId)) reconnected = true;
-    else missing.add(tabId);
+    // A page that is only slow to answer is not disconnected; do not raise a false alarm.
+    if (await ask({ tabId }, { type: 'readMedia' }, CONNECT_TIMEOUT) !== null) return;
+    const answer = await connect(tabId);
+    if (answer) reconnected = true;
+    else if (answer === null) missing.add(tabId);
   }));
   const disconnected = playingTabs.filter(tab => missing.has(tab.id));
   return {
@@ -101,11 +120,14 @@ async function showBadge(state, pauseFailed, held, disconnected) {
   await chrome.action.setBadgeText({ text: badge });
 }
 
-async function reconcile(state, currentTab, forPopup = false) {
+// trust: act on the states the pages already sent instead of asking all of them again. On a busy
+// computer each question can take seconds. Pages that vanished without a word are caught by the
+// other callers, which do ask.
+async function reconcile(state, currentTab, { forPopup = false, trust = false } = {}) {
   const live = await Promise.all(Object.values(state.frames).map(async frame => ({
     ...frame,
     musicTab: isMusicTab(state, frame.tabId, frame.origin),
-    media: await ask(frame, { type: 'readMedia' })
+    media: await readFrame(frame, trust)
   })));
 
   const videoTabs = new Set(live.filter(frame => frame.media?.video && !frame.musicTab)
@@ -120,10 +142,13 @@ async function reconcile(state, currentTab, forPopup = false) {
     // Let the site's pause handler run before checking whether playback stayed paused.
     await new Promise(resolve => setTimeout(resolve, PAUSE_CHECK_DELAY));
     await Promise.all(toPause.map(async frame => {
-      frame.media = await ask(frame, { type: 'readMedia' });
+      const answer = await ask(frame, { type: 'readMedia' });
+      frame.busy = answer === undefined;
+      if (!frame.busy) frame.media = answer;
     }));
   }
-  const stillPlaying = live.filter(needsPause);
+  // A busy page has not refused to pause; it reports by itself once it gets the message.
+  const stillPlaying = live.filter(frame => needsPause(frame) && !frame.busy);
   state.failedPauses = new Set(stillPlaying.map(frame => frame.documentId));
   const pauseFailed = new Set(stillPlaying.map(frame => frame.tabId)).size;
 
@@ -136,18 +161,25 @@ async function reconcile(state, currentTab, forPopup = false) {
     const remaining = resumeSince + (state.quickResume ? QUICK_RESUME_DELAY : RESUME_DELAY) - Date.now();
     if (!state.enabled || remaining <= 0) {
       await Promise.all(ready.map(async frame => {
-        frame.media = await ask(frame, { type: 'resumeMusic' });
+        const answer = await ask(frame, { type: 'resumeMusic' });
+        if (answer !== undefined) frame.media = answer;
       }));
       resumeSince = 0;
     } else {
-      resumeTimer = setTimeout(() => enqueue(reconcile), remaining);
+      resumeTimer = setTimeout(() => enqueue(state => reconcile(state, null, { trust: true })), remaining);
     }
   }
 
   const heldTabs = new Set();
   for (const { documentId, media, tabId } of live) {
     if (media?.held) heldTabs.add(tabId);
-    if (!media?.held && !media?.audio && !media?.video) delete state.frames[documentId];
+    if (media === undefined || media?.held || media?.audio || media?.video) {
+      state.frames[documentId].media = media;
+      continue;
+    }
+    delete state.frames[documentId];
+    // Keep a newer state that arrived in the meantime; its own turn comes next.
+    if (!media || latest.get(documentId) === media) latest.delete(documentId);
   }
 
   await chrome.storage.session.set({ frames: state.frames });
@@ -181,7 +213,7 @@ async function popupState(state, message) {
   }
 
   return {
-    ...await reconcile(state, tab, true),
+    ...await reconcile(state, tab, { forPopup: true }),
     enabled: state.enabled,
     canMark: Boolean(origin),
     autoMusic: isMusicSite(origin),
@@ -195,10 +227,12 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.documentLifecycle && sender.documentLifecycle !== 'active') return;
     const { tab, documentId } = sender;
     const origin = originOf(tab.url) || originOf(sender.url);
+    if (message.state) latest.set(documentId, message.state);
     enqueue(async state => {
-      state.frames[documentId] = { tabId: tab.id, documentId, origin };
+      const media = message.state || state.frames[documentId]?.media;
+      state.frames[documentId] = { tabId: tab.id, documentId, origin, media };
       if (message.stopped) state.quickResume = message.stopped === 'paused';
-      await reconcile(state);
+      await reconcile(state, null, { trust: Boolean(message.state) });
     });
   } else if (message.type === 'resumeBlocked' && sender.tab && sender.documentId) {
     enqueue(state => { state.lastBlocked = Date.now(); });
@@ -216,13 +250,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 
 chrome.tabs.onRemoved.addListener(tabId => enqueue(async state => {
   const removed = Object.values(state.frames).filter(frame => frame.tabId === tabId);
-  for (const frame of removed) delete state.frames[frame.documentId];
+  for (const { documentId } of removed) {
+    delete state.frames[documentId];
+    latest.delete(documentId);
+  }
   if (removed.length) state.quickResume = true;
   if (state.musicTabs[tabId]) {
     delete state.musicTabs[tabId];
     await chrome.storage.session.set({ musicTabs: state.musicTabs });
   }
-  await reconcile(state);
+  await reconcile(state, null, { trust: true });
 }));
 
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {

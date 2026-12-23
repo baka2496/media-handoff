@@ -366,6 +366,15 @@ static class LogicTests
             Check(xml.Contains("<StopIfGoingOnBatteries>false") && xml.Contains("<DisallowStartIfOnBatteries>false") && xml.Contains("<ExecutionTimeLimit>PT0S<"), "拔掉充電線、連續跑超過 3 天都不會被關掉");
             Check(Guard.PointsTo(xml, @"c:\a & b\musicyield.exe") && !Guard.PointsTo(xml, @"D:\MusicYield.exe") && !Guard.PointsTo(null, "x"), "資料夾搬家後會重新設定");
         }
+        {
+            // 2026-12-20：OMEN Gaming Hub 把 Gemini 當成遊戲，其他程式全被擠到 4 個執行緒，4 天沒有還原
+            var me = System.Diagnostics.Process.GetCurrentProcess();
+            var before = me.ProcessorAffinity;
+            me.ProcessorAffinity = new IntPtr(1);
+            Check(Guard.WidenCores(me) && me.ProcessorAffinity.ToInt64() == (1L << Environment.ProcessorCount) - 1, "被限制只能用部分 CPU 核心 → 解除");
+            Check(!Guard.WidenCores(me), "本來就能用全部核心 → 不動它");
+            me.ProcessorAffinity = before;
+        }
 
         Console.WriteLine();
         Console.WriteLine("結果：通過 " + passed + "，失敗 " + failed);

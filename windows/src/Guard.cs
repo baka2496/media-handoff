@@ -29,6 +29,17 @@ namespace MusicYield
 
     public static class Guard
     {
+        // 讓程式可以用全部的 CPU 核心；本來就可以用全部時不動它，傳回 false
+        public static bool WidenCores(Process process)
+        {
+            // 超過 64 個執行緒的電腦會分組，那裡不能這樣算，直接略過
+            if (Environment.ProcessorCount >= 64) return false;
+            long all = (1L << Environment.ProcessorCount) - 1;
+            if (process.ProcessorAffinity.ToInt64() == all) return false;
+            process.ProcessorAffinity = new IntPtr(all);
+            return true;
+        }
+
         public const string TaskName = "MusicYield";
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunValue = "MusicYield";

@@ -57,17 +57,18 @@
   }
 
   function report() {
-    const state = snapshot();
-    const active = Boolean(state && (state.audio || state.video || state.held));
+    const state = snapshot() || { audio: false, video: false, held: false };
+    const active = state.audio || state.video || state.held;
     const next = active ? JSON.stringify(state) : lastReport && stopped;
     if (next !== lastReport) {
       lastReport = next;
-      send('mediaChanged', active ? {} : { stopped });
+      send('mediaChanged', active ? { state } : { state, stopped });
     }
-    if (state?.held && heartbeat === undefined) {
-      // Recheck after an embedded player disappears without a final media event.
+    if (state.held && heartbeat === undefined) {
+      // Without a state, every page is asked again: an embedded player can disappear without a
+      // final media event.
       heartbeat = setInterval(() => send('mediaChanged'), 2500);
-    } else if (!state?.held && heartbeat !== undefined) {
+    } else if (!state.held && heartbeat !== undefined) {
       clearInterval(heartbeat);
       heartbeat = undefined;
     }

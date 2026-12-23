@@ -107,8 +107,8 @@ async function open(url) {
 const playing = page => page.run('!media.paused && media.currentTime > 0');
 const paused = page => page.run('media.paused');
 
-async function openPlaying(path) {
-  const page = await open(site + path);
+async function openPlaying(path, host = site) {
+  const page = await open(host + path);
   await until(() => playing(page), `${path} 開始播放`);
   return page;
 }
@@ -153,8 +153,9 @@ before(async () => {
   chrome = spawn(chromePath, [
     '--headless=new', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
     `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
-    '--autoplay-policy=no-user-gesture-required', '--disable-features=HardwareMediaKeyHandling',
-    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', 'about:blank'
+    // 不要加 --disable-renderer-backgrounding：使用者的 Chrome 會把背景分頁放慢，測試也要一樣，
+    // 不然「電腦忙的時候變很慢」這種問題永遠測不到。
+    '--autoplay-policy=no-user-gesture-required', '--disable-features=HardwareMediaKeyHandling', 'about:blank'
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   chrome.stdio[4].on('data', chunk => {
     buffer += chunk;
@@ -271,6 +272,35 @@ test('擴充功能裝好之前就開著的分頁，不用重新整理就能連�
     await until(() => paused(music), '音樂暫停');
     await other.close();
     await until(() => playing(music), '音樂接播', 2000);
+  });
+
+  await t.test('有一個分頁卡死，也不會拖慢其他分頁', async t => {
+    // 用另一個網址，Chrome 才會把它放在另一個程序，只卡住它自己
+    const stuck = await openPlaying('/music', site.replace('127.0.0.1', 'localhost'));
+    await video.run('media.play()');
+    await until(async () => await paused(music) && await paused(stuck), '兩個音樂分頁都暫停');
+    await sleep(600);
+    await stuck.run('setTimeout(() => { const end = Date.now() + 5000; while (Date.now() < end); }, 0)');
+    await sleep(100);
+    await music.run('events.length = 0');
+
+    const wait = async (action, effect) => {
+      const at = await video.run(`media.${action}(); Date.now()`);
+      return await until(() => music.run(`events.find(event => event.type === '${effect}')?.at`), `音樂 ${effect}`) - at;
+    };
+    const resume = await wait('pause', 'play');
+    const pause = await wait('play', 'pause');
+    t.diagnostic(`別的分頁卡死時：接播 ${resume} 毫秒、暫停 ${pause} 毫秒`);
+    assert.ok(resume < 800, `接播太慢：${resume} 毫秒`);
+    assert.ok(pause < 800, `暫停太慢：${pause} 毫秒`);
+
+    // 卡住的分頁恢復後，要跟上現在的狀態：影片在播，所以它要保持暫停
+    await until(() => stuck.run('true'), '卡住的分頁恢復', 10000);
+    await sleep(1000);
+    assert.equal(await paused(stuck), true);
+    await stuck.close();
+    await video.run('media.pause()');
+    await until(() => playing(music), '音樂接播');
   });
 
   await t.test('使用者自己暫停的音樂，不會被亂接播', async () => {
