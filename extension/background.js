@@ -42,6 +42,14 @@ function isMusicTab(state, tabId, origin) {
   return isMusicSite(origin) || Boolean(origin && state.musicTabs[tabId] === origin);
 }
 
+// Answers and reports travel separately, so an older one can arrive last. Keep the newest.
+function remember(documentId, media) {
+  const known = latest.get(documentId);
+  if (known && known.seq > media.seq) return known;
+  latest.set(documentId, media);
+  return media;
+}
+
 // null: the page is gone or has no media.js. undefined: it is too busy to answer in time, but
 // the message still reaches it, in order, once it gets going again.
 async function ask(frame, message, limit = ANSWER_LIMIT) {
@@ -52,16 +60,15 @@ async function ask(frame, message, limit = ANSWER_LIMIT) {
   const tooSlow = new Promise(resolve => { timer = setTimeout(resolve, limit); });
   const result = await Promise.race([answer, tooSlow]);
   clearTimeout(timer);
-  if (result && frame.documentId) latest.set(frame.documentId, result);
-  return result;
+  return result && frame.documentId ? remember(frame.documentId, result) : result;
 }
 
 // With trust, only pages that never sent their state are asked for it.
 async function readFrame(frame, trust) {
-  const known = latest.get(frame.documentId) ?? frame.media;
-  if (trust && known) return known;
+  const known = () => latest.get(frame.documentId) ?? frame.media;
+  if (trust && known()) return known();
   const answer = await ask(frame, { type: 'readMedia' });
-  return answer === undefined ? known : answer;
+  return answer === undefined ? known() : answer;
 }
 
 // Chrome only adds media.js while a page loads, so tabs that were already open when the
@@ -227,7 +234,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.documentLifecycle && sender.documentLifecycle !== 'active') return;
     const { tab, documentId } = sender;
     const origin = originOf(tab.url) || originOf(sender.url);
-    if (message.state) latest.set(documentId, message.state);
+    if (message.state) remember(documentId, message.state);
     enqueue(async state => {
       const media = message.state || state.frames[documentId]?.media;
       state.frames[documentId] = { tabId: tab.id, documentId, origin, media };

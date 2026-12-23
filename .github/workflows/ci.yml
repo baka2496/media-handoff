@@ -9,6 +9,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: 測試「影音接播」的判斷順序
+        run: node tests/background.test.mjs
       - name: 在真的 Chrome 裡測試「影音接播」
         run: node tests/extension.test.mjs
   windows-helper:

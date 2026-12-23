@@ -15,6 +15,7 @@
   let stopped = 'ended';
   let heartbeat;
   let pending = false;
+  let sequence = 0;
 
   function kind(media) {
     if (!media.isConnected || media.paused || media.ended || media.error ||
@@ -44,6 +45,11 @@
     return state;
   }
 
+  // Lets the receiver tell which of two states is the newer one.
+  function numbered(state) {
+    return state && { ...state, seq: ++sequence };
+  }
+
   function send(type, details) {
     try {
       chrome.runtime.sendMessage({ type, ...details }).catch(() => {});
@@ -62,7 +68,7 @@
     const next = active ? JSON.stringify(state) : lastReport && stopped;
     if (next !== lastReport) {
       lastReport = next;
-      send('mediaChanged', active ? { state } : { state, stopped });
+      send('mediaChanged', { state: numbered(state), ...(active ? {} : { stopped }) });
     }
     if (state.held && heartbeat === undefined) {
       // Without a state, every page is asked again: an embedded player can disappear without a
@@ -155,7 +161,7 @@
       return;
     }
 
-    reply(snapshot());
+    reply(numbered(snapshot()));
     scheduleReport();
   });
 
