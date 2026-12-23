@@ -338,6 +338,35 @@ static class LogicTests
         Check(bad.MinSoundMs == 30 && Math.Abs(bad.PeakThreshold - 0.01f) < 1e-6, "亂填的數值改用預設");
         Check(Program.Friendly("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == "Spotify" && Program.Friendly("MSEdge") == "Edge", "狀態顯示用好讀的名稱");
 
+        Console.WriteLine("自動恢復");
+        {
+            var w = new Watchdog(3);
+            Check(!w.Check(1) && !w.Check(2) && !w.Check(3) && !w.Check(4), "一直有在前進 → 不算卡住");
+            Check(!w.Check(4) && !w.Check(4) && w.Check(4), "連續 3 次沒前進 → 卡住");
+            var again = new Watchdog(3);
+            again.Check(1); again.Check(1); again.Check(1);
+            Check(!again.Check(2) && !again.Check(2), "中間又動了 → 重新計算");
+            // 睡眠醒來：時鐘跳了好幾小時，但只多看了一次 → 不能誤判
+            var sleep = new Watchdog(12);
+            sleep.Check(500);
+            Check(!sleep.Check(500) && !sleep.Check(501), "電腦睡醒 → 不會誤判成卡住");
+        }
+        {
+            var logon = new DateTime(2026, 12, 23, 8, 0, 0);
+            Check(!Guard.StayClosed(null, logon), "不是使用者關的（當掉、被別的程式關掉）→ 自動開回來");
+            Check(Guard.StayClosed(logon.AddHours(1), logon), "使用者自己按了「結束」→ 尊重他，不開回來");
+            Check(!Guard.StayClosed(logon.AddHours(-1), logon), "上次登入時按的「結束」→ 這次登入照常啟動");
+        }
+        {
+            var xml = Guard.TaskXml(@"C:\A & B\MusicYield.exe", "S-1-5-21-1");
+            var doc = new System.Xml.XmlDocument(); doc.LoadXml(xml);
+            Check(xml.Contains("<Command>C:\\A &amp; B\\MusicYield.exe</Command>") && xml.Contains("<Arguments>--auto</Arguments>"), "路徑有 & 也能正確設定");
+            Check(xml.Contains("<Interval>PT1M</Interval>") && xml.Contains("IgnoreNew"), "每分鐘檢查一次，已經在跑就略過");
+            Check(xml.Contains("<Priority>5</Priority>"), "用正常優先權（預設偏低，電腦忙時會變慢）");
+            Check(xml.Contains("<StopIfGoingOnBatteries>false") && xml.Contains("<DisallowStartIfOnBatteries>false") && xml.Contains("<ExecutionTimeLimit>PT0S<"), "拔掉充電線、連續跑超過 3 天都不會被關掉");
+            Check(Guard.PointsTo(xml, @"c:\a & b\musicyield.exe") && !Guard.PointsTo(xml, @"D:\MusicYield.exe") && !Guard.PointsTo(null, "x"), "資料夾搬家後會重新設定");
+        }
+
         Console.WriteLine();
         Console.WriteLine("結果：通過 " + passed + "，失敗 " + failed);
         return failed == 0 ? 0 : 1;
