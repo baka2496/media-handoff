@@ -7,15 +7,12 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
-using Microsoft.Win32;
 
 namespace MusicYield
 {
     public static class Program
     {
         public const string AppName = "音樂讓路";
-        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string RunValue = "MusicYield";
 
         public const int AudioPollMs = 10;   // 多久看一次各程式音量
         // Windows 預設計時器約 15.6ms 才跳一次，Sleep(10) 實際會睡 15~31ms；開 1ms 精度才準
@@ -29,6 +26,7 @@ namespace MusicYield
         static volatile string status = "啟動中…";
         static volatile bool paused;
         static volatile bool stopping;
+        static long loops, goodLoops;   // 偵測迴圈跑了幾次、成功幾次（看有沒有卡住）
 
         [STAThread]
         public static int Main(string[] args)
@@ -44,21 +42,50 @@ namespace MusicYield
             }
             if (Array.IndexOf(args, "--dump") >= 0) return Dump();
 
-            bool created;
-            using (var mutex = new Mutex(true, "MusicYield.SingleInstance", out created))
+            // --auto：工作排程器啟動的；--restart：偵測到自己卡住，重新啟動的
+            bool auto = Array.IndexOf(args, "--auto") >= 0, restart = Array.IndexOf(args, "--restart") >= 0;
+            if (!console) Log.FilePath = Path.Combine(baseDir, "log.txt");
+            if (auto && Guard.UserExitedThisSession()) return 0;
+            if (!console && !auto && !restart)
             {
-                if (!created)
+                Mutex other;
+                if (Mutex.TryOpenExisting(MutexName, out other))
                 {
-                    if (!console) MessageBox.Show(AppName + " 已經在執行了，請看工作列右下角的圖示。", AppName);
+                    other.Dispose();
+                    MessageBox.Show(AppName + " 已經在執行了，請看工作列右下角的圖示。", AppName);
                     return 1;
                 }
-                if (!console) Log.FilePath = Path.Combine(baseDir, "log.txt");
+                Guard.ClearUserExit();
+                if (Guard.HandOver()) return 0;
+            }
+
+            bool created;
+            using (var mutex = new Mutex(true, MutexName, out created))
+            {
+                if (!created && restart)
+                {
+                    try { created = mutex.WaitOne(15000); } catch (AbandonedMutexException) { created = true; }
+                }
+                if (!created) return auto ? 0 : 1;
+                if (auto) try { if (Guard.HasOldRunEntry()) Guard.RemoveOldRunEntry(); } catch { }
+                AppDomain.CurrentDomain.UnhandledException += delegate(object o, UnhandledExceptionEventArgs e)
+                {
+                    Log.Write("當掉了：" + e.ExceptionObject);
+                    if (!console) Restart();
+                };
                 LoadSettings(true);
-                Log.Write("啟動");
+                Log.Write(auto ? "啟動（由工作排程器）" : "啟動");
+                UseAllCores();
                 var worker = new Thread(Worker);
                 worker.IsBackground = true;
                 worker.SetApartmentState(ApartmentState.MTA);
                 worker.Start();
+                if (!console)
+                {
+                    var watch = new Thread(Watch);
+                    watch.IsBackground = true;
+                    watch.Start();
+                }
 
                 if (console)
                 {
@@ -71,6 +98,48 @@ namespace MusicYield
                 Log.Write("結束");
             }
             return 0;
+        }
+
+        const string MutexName = "MusicYield.SingleInstance";
+
+        // 每 5 秒看一次偵測有沒有在前進：停住 1 分鐘、或連續 5 分鐘都出錯，就重新啟動自己
+        static void Watch()
+        {
+            var stuck = new Watchdog(12);
+            var failing = new Watchdog(60);
+            while (!stopping)
+            {
+                Thread.Sleep(5000);
+                UseAllCores();
+                bool isStuck = stuck.Check(Interlocked.Read(ref loops)), isFailing = failing.Check(Interlocked.Read(ref goodLoops));
+                if (stopping || (!isStuck && !isFailing)) continue;
+                Log.Write(isStuck ? "偵測卡住 1 分鐘，自動重新啟動" : "連續 5 分鐘讀不到聲音狀態，自動重新啟動");
+                Restart();
+            }
+        }
+
+        // 遊戲加速軟體（例如 OMEN Gaming Hub）會把其他程式擠到少數幾個核心，擠滿時反應會忽快忽慢，
+        // 而且遊戲關掉後不一定會還原。這裡只解除自己的限制，不動別的程式。
+        static void UseAllCores()
+        {
+            try
+            {
+                using (var me = Process.GetCurrentProcess())
+                {
+                    long before = me.ProcessorAffinity.ToInt64();
+                    if (!Guard.WidenCores(me)) return;
+                    Log.Write("被限制只能用部分 CPU 核心（" + before.ToString("X") + "），已解除");
+                }
+            }
+            catch { }
+        }
+
+        static void Restart()
+        {
+            // 有設定自動恢復就交給工作排程器開回來，沒有就自己開一個新的
+            try { if (!Guard.Installed) Process.Start(Application.ExecutablePath, "--restart"); }
+            catch (Exception e) { Log.Write("重新啟動失敗：" + e.Message); }
+            Process.GetCurrentProcess().Kill();
         }
 
         static void LoadSettings(bool force)
@@ -171,6 +240,12 @@ namespace MusicYield
                     string musicId = decider.PausedId != null ? decider.PausedId : candidate;
 
                     var sources = audio.Snapshot();
+                    // 只看名字直接對得上的程式（不算自動學到的）
+                    if (Decider.MusicIsHeard(sources, musicId, s, null) && decider.NoteOwnSound(musicId))
+                    {
+                        Log.Write("更正：" + musicId + " 有自己的聲音，之前自動學到的其他程式不算它的，已忘掉。");
+                        SaveLearned(decider);
+                    }
                     string who;
                     bool loud = Decider.OtherIsLoud(sources, musicId, s, selfPid, decider.LearnedFor(musicId), out who);
                     if (loud) lastWho = who;
@@ -221,6 +296,7 @@ namespace MusicYield
                     status = st;
                     if (st != lastStatus) { if (lastStatus != null && !st.StartsWith("已暫停")) Log.Write("狀態：" + st); lastStatus = st; }
                     errors = 0;
+                    Interlocked.Increment(ref goodLoops);
                 }
                 catch (Exception e)
                 {
@@ -230,6 +306,7 @@ namespace MusicYield
                     sessions = null;
                     if (errors > 3) Thread.Sleep(1000);
                 }
+                Interlocked.Increment(ref loops);
                 Thread.Sleep(AudioPollMs);
             }
             timeEndPeriod(1);
@@ -257,26 +334,12 @@ namespace MusicYield
             }
         }
 
-        static bool AutoStart
-        {
-            get
-            {
-                using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
-                    return k != null && k.GetValue(RunValue) != null;
-            }
-            set
-            {
-                using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
-                {
-                    if (value) k.SetValue(RunValue, "\"" + Application.ExecutablePath + "\"");
-                    else k.DeleteValue(RunValue, false);
-                }
-            }
-        }
-
         static void RunTray()
         {
             Application.EnableVisualStyles();
+            // 選單或圖示出錯時只寫紀錄，不要跳出錯誤視窗把程式停在那裡
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object o, ThreadExceptionEventArgs e) { Log.Write("圖示錯誤：" + e.Exception.Message); };
             var normal = MakeIcon(Color.FromArgb(37, 99, 235));
             var pausedIcon = MakeIcon(Color.FromArgb(217, 119, 6));
             var offIcon = MakeIcon(Color.FromArgb(120, 120, 120));
@@ -288,15 +351,15 @@ namespace MusicYield
             var statusItem = new ToolStripMenuItem(status); statusItem.Enabled = false;
             var enabledItem = new ToolStripMenuItem("自動暫停與接播"); enabledItem.CheckOnClick = true; enabledItem.Checked = settings.Enabled;
             enabledItem.CheckedChanged += delegate { settings.Enabled = enabledItem.Checked; Log.Write(enabledItem.Checked ? "使用者啟用" : "使用者停用"); };
-            var autoItem = new ToolStripMenuItem("開機時自動執行"); autoItem.CheckOnClick = true;
-            try { autoItem.Checked = AutoStart; } catch { }
-            autoItem.CheckedChanged += delegate { try { AutoStart = autoItem.Checked; } catch (Exception e) { MessageBox.Show("無法設定：" + e.Message, AppName); } };
+            var autoItem = new ToolStripMenuItem("開機自動執行，被關掉會自動恢復"); autoItem.CheckOnClick = true;
+            try { autoItem.Checked = Guard.Installed; } catch { }
+            autoItem.CheckedChanged += delegate { try { if (autoItem.Checked) Guard.Install(); else Guard.Remove(); } catch (Exception e) { MessageBox.Show("無法設定：" + e.Message, AppName); } };
             var settingsItem = new ToolStripMenuItem("打開設定檔");
             settingsItem.Click += delegate { LoadSettings(false); Process.Start("notepad.exe", "\"" + settingsPath + "\""); };
             var logItem = new ToolStripMenuItem("查看紀錄");
             logItem.Click += delegate { if (File.Exists(Log.FilePath)) Process.Start("notepad.exe", "\"" + Log.FilePath + "\""); };
             var exitItem = new ToolStripMenuItem("結束");
-            exitItem.Click += delegate { tray.Visible = false; Application.Exit(); };
+            exitItem.Click += delegate { Guard.NoteUserExit(); tray.Visible = false; Application.Exit(); };
             menu.Items.AddRange(new ToolStripItem[] { statusItem, new ToolStripSeparator(), enabledItem, autoItem, settingsItem, logItem, new ToolStripSeparator(), exitItem });
             tray.ContextMenuStrip = menu;
             // 左鍵點一下也打開選單

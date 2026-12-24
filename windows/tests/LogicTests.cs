@@ -201,6 +201,30 @@ static class LogicTests
             }
             Check(d.LearnedFor("Chrome") == null && !d.Blocked.Contains("Chrome") && pauses == 6, "連續訊息提示音每次都暫停（" + pauses + " 次），不會被誤學");
         }
+        foreach (bool everHeard in new[] { false, true })
+        {
+            // 重現 2026-12-21 23:18 的紀錄：在 Chrome 聽歌、GGnet 短音效每隔幾秒響一次，響的瞬間 Chrome 剛接播還沒出聲
+            var fast = new Settings();
+            var d = new Decider(); long t = 0; int pauses = 0;
+            if (everHeard) d.NoteOwnSound("Chrome");
+            for (int round = 0; round < 10; round++)
+                for (int i = 0; i < 2500; i += 20, t += 20)
+                {
+                    var learned = d.LearnedFor("Chrome");
+                    bool loud = i < 200 && !(learned != null && learned.Contains("ggnet"));
+                    var c = d.Tick(t, fast, d.PausedId != null ? null : "Chrome", d.PausedId != null ? PausedState.Paused : PausedState.None, loud, loud ? "GGnet" : null, false);
+                    if (c.Kind == CommandKind.Pause) pauses++;
+                }
+            if (everHeard) Check(d.LearnedFor("Chrome") == null && !d.Blocked.Contains("Chrome") && pauses == 10, "聽過 Chrome 自己的聲音 → GGnet 每次響都暫停（" + pauses + " / 10 次），不會被誤學");
+            else Check(d.LearnedFor("Chrome") != null && pauses < 10, "對照：沒聽過 Chrome 的聲音時會被誤學（只暫停 " + pauses + " / 10 次），確認這個測試抓得到問題");
+        }
+        {
+            // 之前已經學錯的，聽到音樂自己的聲音後自動忘掉；別的音樂學到的不受影響
+            var d = new Decider(); d.Learn("Chrome", "GGnet"); d.Learn("Odd.MusicApp", "oddplayer");
+            Check(d.NoteOwnSound("Chrome") && d.LearnedFor("Chrome") == null, "之前誤學的 Chrome|ggnet 會自動忘掉");
+            Check(!d.NoteOwnSound("Chrome") && d.LearnedFor("Odd.MusicApp") != null, "只忘掉一次，其他正確學到的保留");
+            Check(!Decider.MusicIsHeard(new List<SoundSource> { Src("oddplayer", 0.5f) }, "Odd.MusicApp", s, null), "靠學習才對得上的程式，不算「音樂自己的聲音」，不會被誤刪");
+        }
         {
             // 真的別人在講話（暫停後聲音沒有馬上停）→ 不算循環
             var d = new Decider(); long t = 0; int pauses = 0;
@@ -313,6 +337,44 @@ static class LogicTests
         var bad = Settings.Parse("min_sound_ms=abc\npeak_threshold=5");
         Check(bad.MinSoundMs == 30 && Math.Abs(bad.PeakThreshold - 0.01f) < 1e-6, "亂填的數值改用預設");
         Check(Program.Friendly("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == "Spotify" && Program.Friendly("MSEdge") == "Edge", "狀態顯示用好讀的名稱");
+
+        Console.WriteLine("自動恢復");
+        {
+            var w = new Watchdog(3);
+            Check(!w.Check(1) && !w.Check(2) && !w.Check(3) && !w.Check(4), "一直有在前進 → 不算卡住");
+            Check(!w.Check(4) && !w.Check(4) && w.Check(4), "連續 3 次沒前進 → 卡住");
+            var again = new Watchdog(3);
+            again.Check(1); again.Check(1); again.Check(1);
+            Check(!again.Check(2) && !again.Check(2), "中間又動了 → 重新計算");
+            // 睡眠醒來：時鐘跳了好幾小時，但只多看了一次 → 不能誤判
+            var sleep = new Watchdog(12);
+            sleep.Check(500);
+            Check(!sleep.Check(500) && !sleep.Check(501), "電腦睡醒 → 不會誤判成卡住");
+        }
+        {
+            var logon = new DateTime(2026, 12, 23, 8, 0, 0);
+            Check(!Guard.StayClosed(null, logon), "不是使用者關的（當掉、被別的程式關掉）→ 自動開回來");
+            Check(Guard.StayClosed(logon.AddHours(1), logon), "使用者自己按了「結束」→ 尊重他，不開回來");
+            Check(!Guard.StayClosed(logon.AddHours(-1), logon), "上次登入時按的「結束」→ 這次登入照常啟動");
+        }
+        {
+            var xml = Guard.TaskXml(@"C:\A & B\MusicYield.exe", "S-1-5-21-1");
+            var doc = new System.Xml.XmlDocument(); doc.LoadXml(xml);
+            Check(xml.Contains("<Command>C:\\A &amp; B\\MusicYield.exe</Command>") && xml.Contains("<Arguments>--auto</Arguments>"), "路徑有 & 也能正確設定");
+            Check(xml.Contains("<Interval>PT1M</Interval>") && xml.Contains("IgnoreNew"), "每分鐘檢查一次，已經在跑就略過");
+            Check(xml.Contains("<Priority>5</Priority>"), "用正常優先權（預設偏低，電腦忙時會變慢）");
+            Check(xml.Contains("<StopIfGoingOnBatteries>false") && xml.Contains("<DisallowStartIfOnBatteries>false") && xml.Contains("<ExecutionTimeLimit>PT0S<"), "拔掉充電線、連續跑超過 3 天都不會被關掉");
+            Check(Guard.PointsTo(xml, @"c:\a & b\musicyield.exe") && !Guard.PointsTo(xml, @"D:\MusicYield.exe") && !Guard.PointsTo(null, "x"), "資料夾搬家後會重新設定");
+        }
+        {
+            // 2026-12-20：OMEN Gaming Hub 把 Gemini 當成遊戲，其他程式全被擠到 4 個執行緒，4 天沒有還原
+            var me = System.Diagnostics.Process.GetCurrentProcess();
+            var before = me.ProcessorAffinity;
+            me.ProcessorAffinity = new IntPtr(1);
+            Check(Guard.WidenCores(me) && me.ProcessorAffinity.ToInt64() == (1L << Environment.ProcessorCount) - 1, "被限制只能用部分 CPU 核心 → 解除");
+            Check(!Guard.WidenCores(me), "本來就能用全部核心 → 不動它");
+            me.ProcessorAffinity = before;
+        }
 
         Console.WriteLine();
         Console.WriteLine("結果：通過 " + passed + "，失敗 " + failed);
